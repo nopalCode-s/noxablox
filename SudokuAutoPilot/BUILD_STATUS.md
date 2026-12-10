@@ -1,0 +1,1 @@
+The Android APK build is configured in .github/workflows/build-sudoku-autopilot.yml. The APK is published as a GitHub Actions artifact when the workflow completes successfully.
