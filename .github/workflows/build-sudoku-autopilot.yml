@@ -1,10 +1,10 @@
-name: Build Sudoku AutoPilot APK
+name: Build Lightweight Sudoku Solver APK
 
 on:
   workflow_dispatch:
     inputs:
       source_branch:
-        description: "Branch containing the Android project"
+        description: "Branch containing the lightweight Android project"
         required: true
         default: "sudoku-autopilot"
   push:
@@ -34,14 +34,14 @@ jobs:
         with:
           gradle-version: "8.9"
 
-      - name: Build debug APK
+      - name: Build lightweight APK
         working-directory: SudokuAutoPilot
         run: gradle --no-daemon assembleDebug
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: SudokuAutoPilot-debug-apk
+          name: Sudoku-Solver-v2-apk
           path: SudokuAutoPilot/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
           retention-days: 14
