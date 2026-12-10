@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">Sudoku AutoPilot</string>
+    <string name="accessibility_description">Membaca papan Sudoku dan mengirim ketukan setelah pengguna memulai proses.</string>
+</resources>
