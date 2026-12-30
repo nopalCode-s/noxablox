@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react';
 import { createBrowserClient } from '@supabase/ssr';
 
 type User = { id: string; email?: string };
@@ -92,7 +92,7 @@ export default function Home() {
     }).catch((error) => setNotice(error.message));
   }, [user, loadProjects, loadProviders, loadProject]);
 
-  async function handleAuth(event: React.FormEvent) {
+  async function handleAuth(event: FormEvent) {
     event.preventDefault();
     if (!supabase) return;
     setAuthMessage('');
@@ -160,7 +160,7 @@ export default function Home() {
     setActiveFile(null); setCode(''); await refreshFiles();
   }
 
-  async function addProvider(event: React.FormEvent) {
+  async function addProvider(event: FormEvent) {
     event.preventDefault();
     setSettingsError('');
     const response = await fetch('/api/providers', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ providerKey, label: providerLabel, modelId, apiKey }) });
@@ -180,7 +180,7 @@ export default function Home() {
     if (providerId === id) setProviderId('');
   }
 
-  async function sendMessage(event: React.FormEvent) {
+  async function sendMessage(event: FormEvent) {
     event.preventDefault();
     if (!prompt.trim() || !activeProject || !providerId || busy) return;
     const currentPrompt = prompt.trim();
