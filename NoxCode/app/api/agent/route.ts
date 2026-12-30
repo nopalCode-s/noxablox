@@ -255,7 +255,7 @@ export async function POST(request: NextRequest) {
           prompt,
         ].join('\n');
 
-        const generationResponse = await fetch(provider.base_url.replace(/\\/+$/, '') + '/chat/completions', {
+        const generationResponse = await fetch(provider.base_url.replace(/\/+$/, '') + '/chat/completions', {
           method: 'POST',
           headers: { Authorization: 'Bearer ' + apiKey, 'Content-Type': 'application/json' },
           body: JSON.stringify({
