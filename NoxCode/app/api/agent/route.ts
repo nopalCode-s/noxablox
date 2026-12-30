@@ -297,6 +297,34 @@ export async function POST(request: NextRequest) {
             } catch { /* Ignore an incomplete terminal frame. */ }
           }
         }
+        buffer += decoder.decode();
+        const trailingLine = buffer.trim();
+        if (trailingLine.startsWith('data:')) {
+          const raw = trailingLine.slice(5).trim();
+          if (raw && raw !== '[DONE]') {
+            try {
+              const packet = JSON.parse(raw);
+              const delta = packet?.choices?.[0]?.delta;
+              if (typeof delta?.content === 'string') {
+                stepText += delta.content;
+                finalText += delta.content;
+                send('delta', { text: delta.content });
+              }
+              if (Array.isArray(delta?.tool_calls)) {
+                for (const item of delta.tool_calls) {
+                  const index = Number(item.index ?? 0);
+                  const current = calls.get(index) || { id: '', name: '', arguments: '' };
+                  if (item.id) current.id = item.id;
+                  if (item.function?.name) current.name += item.function.name;
+                  if (item.function?.arguments) current.arguments += item.function.arguments;
+                  calls.set(index, current);
+                }
+              }
+            } catch {
+              // Ignore a partial or malformed final frame.
+            }
+          }
+        }
         const toolCalls = Array.from(calls.entries()).sort((a, b) => a[0] - b[0]).map(([, call]) => call);
         if (!toolCalls.length) {
           if (filesWritten === 0 && looksLikeBuildRequest(prompt)) {
