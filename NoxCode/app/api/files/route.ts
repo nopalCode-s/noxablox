@@ -1,11 +1,11 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { requireUser } from '@/lib/auth';
-import { getAdminDb } from '@/lib/supabase/admin';
+import { getUserDb } from '@/lib/supabase/admin';
 import { assertTextSize, normalizeWorkspacePath } from '@/lib/paths';
 
 export const runtime = 'nodejs';
 
-async function ownedProject(db: ReturnType<typeof getAdminDb>, projectId: string, userId: string) {
+async function ownedProject(db: Awaited<ReturnType<typeof getUserDb>>, projectId: string, userId: string) {
   const { data, error } = await db.from('projects').select('id').eq('id', projectId).eq('user_id', userId).maybeSingle();
   if (error) throw error;
   return Boolean(data);
@@ -18,7 +18,7 @@ export async function POST(request: NextRequest) {
     const body = await request.json();
     const projectId = String(body.projectId || '');
     if (!projectId) return NextResponse.json({ error: 'Project ID is required.' }, { status: 400 });
-    const db = getAdminDb();
+    const db = await getUserDb();
     if (!(await ownedProject(db, projectId, user.id))) return NextResponse.json({ error: 'Project not found.' }, { status: 404 });
 
     if (body.action === 'save_file') {
