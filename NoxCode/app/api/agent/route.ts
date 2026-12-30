@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { requireUser } from '@/lib/auth';
-import { getAdminDb } from '@/lib/supabase/admin';
+import { getUserDb } from '@/lib/supabase/admin';
 import { decryptSecret } from '@/lib/crypto';
 import { assertTextSize, normalizeWorkspacePath } from '@/lib/paths';
 
@@ -18,7 +18,7 @@ const toolSpecs = [
   { type: 'function', function: { name: 'move_path', description: 'Move or rename a file or folder while preserving its descendants.', parameters: { type: 'object', properties: { from: { type: 'string' }, to: { type: 'string' } }, required: ['from', 'to'], additionalProperties: false } } },
 ];
 
-async function runTool(name: string, args: Record<string, unknown>, db: ReturnType<typeof getAdminDb>, userId: string, projectId: string) {
+async function runTool(name: string, args: Record<string, unknown>, db: Awaited<ReturnType<typeof getUserDb>>, userId: string, projectId: string) {
   if (name === 'list_files') {
     const { data, error } = await db.from('project_files').select('path,kind,updated_at').eq('project_id', projectId).eq('user_id', userId).order('path').limit(500);
     if (error) throw error;
@@ -116,7 +116,7 @@ export async function POST(request: NextRequest) {
     const prompt = String(body.message || '').trim().slice(0, 12000);
     if (!projectId || !providerId || !prompt) return NextResponse.json({ error: 'Project, model provider, and message are required.' }, { status: 400 });
 
-    const db = getAdminDb();
+    const db = await getUserDb();
     const { data: project, error: projectError } = await db.from('projects').select('id,name').eq('id', projectId).eq('user_id', user.id).maybeSingle();
     if (projectError) throw projectError;
     if (!project) return NextResponse.json({ error: 'Project not found.' }, { status: 404 });
