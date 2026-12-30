@@ -266,7 +266,7 @@ export default function Home() {
       buffer += decoder.decode();
       if (buffer.trim()) processBlock(buffer);
       const refreshed = await refreshFiles();
-      const htmlEntry = (refreshed || []).find((item: FileItem) => item.kind === 'file' && item.path.toLowerCase() === 'index.html');
+      const htmlEntry = (refreshed || []).find((item: FileItem) => item.kind === 'file' && item.path.toLowerCase() === 'index.html') || (refreshed || []).find((item: FileItem) => item.kind === 'file' && item.path.toLowerCase().endsWith('/index.html'));
       const primaryEntry = htmlEntry || (refreshed || []).find((item: FileItem) => item.kind === 'file' && /^(app\/page\.(tsx|jsx)|src\/app\.(tsx|jsx)|src\/index\.(tsx|jsx)|index\.html)$/i.test(item.path));
       if (primaryEntry) {
         setActiveFile(primaryEntry);
