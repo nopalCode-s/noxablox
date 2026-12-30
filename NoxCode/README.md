@@ -19,7 +19,7 @@ The first version stores project file contents in Supabase, not on the Vercel ap
 
 1. Create a Supabase project in the Singapore region if possible, or use an existing active project dedicated to NoxCode.
 2. Open the SQL Editor and run `supabase/migrations/0001_noxcode_schema.sql`.
-3. Copy the project URL, publishable/anon key, and server-only service role key.
+3. Copy the project URL and publishable API key.
 4. Enable email/password authentication in Supabase Auth. Email confirmation can remain enabled.
 
 ## Environment variables
@@ -27,8 +27,7 @@ The first version stores project file contents in Supabase, not on the Vercel ap
 Set these in Vercel for Production, Preview, and Development:
 
 - `NEXT_PUBLIC_SUPABASE_URL`: Supabase project URL.
-- `NEXT_PUBLIC_SUPABASE_ANON_KEY`: Supabase anon key, or use `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY` for the new key format.
-- `SUPABASE_SERVICE_ROLE_KEY`: server-only Supabase service role key. Never use a `NEXT_PUBLIC_` prefix for this key.
+- `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY`: Supabase publishable API key.
 - `APP_ENCRYPTION_KEY`: exactly 64 hexadecimal characters (32 random bytes). Generate with `node -e "console.log(require('node:crypto').randomBytes(32).toString('hex'))"` and save it in Vercel as an encrypted environment variable. Do not put it in Git.
 
 ## Add a model
