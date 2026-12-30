@@ -1,0 +1,237 @@
+import { NextRequest, NextResponse } from 'next/server';
+import { requireUser } from '@/lib/auth';
+import { getAdminDb } from '@/lib/supabase/admin';
+import { decryptSecret } from '@/lib/crypto';
+import { assertTextSize, normalizeWorkspacePath } from '@/lib/paths';
+
+export const runtime = 'nodejs';
+export const maxDuration = 60;
+
+const ALLOWED_HOSTS = new Set(['openrouter.ai', 'api.openai.com', 'api.deepseek.com', 'api.groq.com', 'api.together.xyz', 'api.fireworks.ai', 'api.siliconflow.cn', 'api.mistral.ai', 'ai-gateway.vercel.sh']);
+
+const toolSpecs = [
+  { type: 'function', function: { name: 'list_files', description: 'List the files and folders in the current project. Use this before editing an unfamiliar project.', parameters: { type: 'object', properties: {}, additionalProperties: false } } },
+  { type: 'function', function: { name: 'read_file', description: 'Read the complete text content of a project file.', parameters: { type: 'object', properties: { path: { type: 'string', description: 'Workspace-relative path.' } }, required: ['path'], additionalProperties: false } } },
+  { type: 'function', function: { name: 'write_file', description: 'Create a new file or replace the contents of an existing file. Parent folders are created as folder entries automatically.', parameters: { type: 'object', properties: { path: { type: 'string' }, content: { type: 'string' } }, required: ['path', 'content'], additionalProperties: false } } },
+  { type: 'function', function: { name: 'create_folder', description: 'Create a folder in the project workspace.', parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'], additionalProperties: false } } },
+  { type: 'function', function: { name: 'delete_path', description: 'Delete a file or folder and its descendants from the project. Use only when the user requested deletion or the task clearly requires removing generated files.', parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'], additionalProperties: false } } },
+  { type: 'function', function: { name: 'move_path', description: 'Move or rename a file or folder while preserving its descendants.', parameters: { type: 'object', properties: { from: { type: 'string' }, to: { type: 'string' } }, required: ['from', 'to'], additionalProperties: false } } },
+];
+
+async function runTool(name: string, args: Record<string, unknown>, db: ReturnType<typeof getAdminDb>, userId: string, projectId: string) {
+  if (name === 'list_files') {
+    const { data, error } = await db.from('project_files').select('path,kind,updated_at').eq('project_id', projectId).eq('user_id', userId).order('path').limit(500);
+    if (error) throw error;
+    return { files: data || [] };
+  }
+
+  if (name === 'read_file') {
+    const path = normalizeWorkspacePath(String(args.path || ''));
+    const { data, error } = await db.from('project_files').select('content,kind').eq('project_id', projectId).eq('user_id', userId).eq('path', path).maybeSingle();
+    if (error) throw error;
+    if (!data) return { error: 'File not found: ' + path };
+    if (data.kind === 'directory') return { error: 'That path is a folder, not a file.' };
+    return { path, content: String(data.content || '').slice(0, 120000) };
+  }
+
+  if (name === 'write_file') {
+    const path = normalizeWorkspacePath(String(args.path || ''));
+    const content = String(args.content ?? '');
+    assertTextSize(content);
+    const parentParts = path.split('/').slice(0, -1);
+    for (let i = 1; i <= parentParts.length; i++) {
+      const folder = parentParts.slice(0, i).join('/');
+      const { error: folderError } = await db.from('project_files').upsert({ user_id: userId, project_id: projectId, path: folder, kind: 'directory', content: '' }, { onConflict: 'project_id,path', ignoreDuplicates: true });
+      if (folderError) throw folderError;
+    }
+    const { error } = await db.from('project_files').upsert({ user_id: userId, project_id: projectId, path, kind: 'file', content, updated_at: new Date().toISOString() }, { onConflict: 'project_id,path' });
+    if (error) throw error;
+    return { ok: true, path, bytes: new TextEncoder().encode(content).byteLength };
+  }
+
+  if (name === 'create_folder') {
+    const path = normalizeWorkspacePath(String(args.path || ''));
+    const { error } = await db.from('project_files').upsert({ user_id: userId, project_id: projectId, path, kind: 'directory', content: '' }, { onConflict: 'project_id,path', ignoreDuplicates: true });
+    if (error) throw error;
+    return { ok: true, path };
+  }
+
+  if (name === 'delete_path') {
+    const path = normalizeWorkspacePath(String(args.path || ''));
+    const { data, error } = await db.from('project_files').select('id,path').eq('project_id', projectId).eq('user_id', userId);
+    if (error) throw error;
+    const ids = (data || []).filter((entry) => entry.path === path || entry.path.startsWith(path + '/')).map((entry) => entry.id);
+    if (ids.length) {
+      const { error: deleteError } = await db.from('project_files').delete().in('id', ids).eq('user_id', userId);
+      if (deleteError) throw deleteError;
+    }
+    return { ok: true, deleted: ids.length, path };
+  }
+
+  if (name === 'move_path') {
+    const from = normalizeWorkspacePath(String(args.from || ''));
+    const to = normalizeWorkspacePath(String(args.to || ''));
+    if (to === from || to.startsWith(from + '/')) throw new Error('Cannot move a path into itself.');
+    const { data, error } = await db.from('project_files').select('id,path,kind,content').eq('project_id', projectId).eq('user_id', userId);
+    if (error) throw error;
+    const matches = (data || []).filter((entry) => entry.path === from || entry.path.startsWith(from + '/'));
+    if (!matches.length) return { error: 'Source path not found.' };
+    const now = new Date().toISOString();
+    for (const entry of matches) {
+      const nextPath = to + entry.path.slice(from.length);
+      const { error: insertError } = await db.from('project_files').upsert({ user_id: userId, project_id: projectId, path: nextPath, kind: entry.kind, content: entry.content, updated_at: now }, { onConflict: 'project_id,path' });
+      if (insertError) throw insertError;
+    }
+    const ids = matches.map((entry) => entry.id);
+    const { error: deleteError } = await db.from('project_files').delete().in('id', ids).eq('user_id', userId);
+    if (deleteError) throw deleteError;
+    return { ok: true, from, to, moved: matches.length };
+  }
+
+  return { error: 'Unknown tool: ' + name };
+}
+
+function sseResponse(run: (send: (event: string, payload: unknown) => void) => Promise<void>) {
+  const encoder = new TextEncoder();
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      const send = (event: string, payload: unknown) => controller.enqueue(encoder.encode('event: ' + event + '\ndata: ' + JSON.stringify(payload) + '\n\n'));
+      run(send).then(() => controller.close()).catch((error) => {
+        send('error', { message: error instanceof Error ? error.message : 'Agent execution failed.' });
+        controller.close();
+      });
+    },
+  });
+  return new Response(stream, { headers: { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-cache, no-transform', Connection: 'keep-alive', 'X-Accel-Buffering': 'no' } });
+}
+
+export async function POST(request: NextRequest) {
+  const user = await requireUser();
+  if (!user) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+
+  try {
+    const body = await request.json();
+    const projectId = String(body.projectId || '');
+    const providerId = String(body.providerId || '');
+    const prompt = String(body.message || '').trim().slice(0, 12000);
+    if (!projectId || !providerId || !prompt) return NextResponse.json({ error: 'Project, model provider, and message are required.' }, { status: 400 });
+
+    const db = getAdminDb();
+    const { data: project, error: projectError } = await db.from('projects').select('id,name').eq('id', projectId).eq('user_id', user.id).maybeSingle();
+    if (projectError) throw projectError;
+    if (!project) return NextResponse.json({ error: 'Project not found.' }, { status: 404 });
+
+    const { data: provider, error: providerError } = await db.from('ai_providers').select('*').eq('id', providerId).eq('user_id', user.id).single();
+    if (providerError || !provider) return NextResponse.json({ error: 'AI provider not found. Add an API key in Model settings.' }, { status: 404 });
+    const providerUrl = new URL(provider.base_url);
+    if (providerUrl.protocol !== 'https:' || !ALLOWED_HOSTS.has(providerUrl.hostname)) return NextResponse.json({ error: 'This provider endpoint is not allowed.' }, { status: 400 });
+
+    let conversationId = String(body.conversationId || '');
+    if (conversationId) {
+      const { data: existing, error } = await db.from('conversations').select('id').eq('id', conversationId).eq('project_id', projectId).eq('user_id', user.id).maybeSingle();
+      if (error) throw error;
+      if (!existing) conversationId = '';
+    }
+    if (!conversationId) {
+      const { data: created, error } = await db.from('conversations').insert({ user_id: user.id, project_id: projectId, title: prompt.slice(0, 72) }).select('id').single();
+      if (error) throw error;
+      conversationId = created.id;
+    }
+
+    const { data: history, error: historyError } = await db.from('messages').select('role,content').eq('conversation_id', conversationId).eq('user_id', user.id).order('created_at', { ascending: true }).limit(24);
+    if (historyError) throw historyError;
+    const { error: saveUserError } = await db.from('messages').insert({ user_id: user.id, conversation_id: conversationId, role: 'user', content: prompt });
+    if (saveUserError) throw saveUserError;
+
+    const apiKey = decryptSecret(provider.api_key_encrypted);
+    const baseMessages: Array<Record<string, unknown>> = [
+      { role: 'system', content: 'You are NoxCode, a careful software engineering agent. Work directly in the user workspace using tools. First inspect files when context is missing. Make small, coherent changes, create folders before large structures, and use read_file before modifying existing files. Do not claim a file was changed unless a write_file tool succeeded. Explain your plan briefly, then do the work. Never delete files unless the user requested it or the task clearly requires it. Workspace project: ' + project.name + '. Keep files concise and avoid unnecessary dependencies.' },
+      ...((history || []).filter((item) => item.role === 'user' || item.role === 'assistant').map((item) => ({ role: item.role, content: item.content }))),
+      { role: 'user', content: prompt },
+    ];
+
+    return sseResponse(async (send) => {
+      send('start', { conversationId, model: provider.model_id, provider: provider.label });
+      const messages = baseMessages.slice();
+      let finalText = '';
+      let totalToolCalls = 0;
+
+      for (let step = 0; step < 8; step++) {
+        const response = await fetch(provider.base_url.replace(/\/+$/, '') + '/chat/completions', {
+          method: 'POST',
+          headers: { Authorization: 'Bearer ' + apiKey, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ model: provider.model_id, messages, tools: toolSpecs, tool_choice: 'auto', temperature: 0.2, stream: true }),
+          signal: AbortSignal.timeout(55000),
+        });
+        if (!response.ok) {
+          const detail = (await response.text()).slice(0, 700);
+          throw new Error('Model provider error (' + response.status + '): ' + detail);
+        }
+        if (!response.body) throw new Error('The model provider returned an empty stream.');
+
+        const reader = response.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+        let stepText = '';
+        const calls = new Map<number, { id: string; name: string; arguments: string }>();
+        let finished = false;
+
+        while (!finished) {
+          const chunk = await reader.read();
+          if (chunk.done) break;
+          buffer += decoder.decode(chunk.value, { stream: true });
+          const lines = buffer.split('\n');
+          buffer = lines.pop() || '';
+          for (const line of lines) {
+            if (!line.startsWith('data:')) continue;
+            const raw = line.slice(5).trim();
+            if (!raw || raw === '[DONE]') { if (raw === '[DONE]') finished = true; continue; }
+            let packet: any;
+            try { packet = JSON.parse(raw); } catch { continue; }
+            const delta = packet?.choices?.[0]?.delta;
+            if (typeof delta?.content === 'string') {
+              stepText += delta.content;
+              finalText += delta.content;
+              send('delta', { text: delta.content });
+            }
+            if (Array.isArray(delta?.tool_calls)) {
+              for (const item of delta.tool_calls) {
+                const index = Number(item.index || 0);
+                const current = calls.get(index) || { id: '', name: '', arguments: '' };
+                if (item.id) current.id = item.id;
+                if (item.function?.name) current.name += item.function.name;
+                if (item.function?.arguments) current.arguments += item.function.arguments;
+                calls.set(index, current);
+              }
+            }
+          }
+        }
+        const toolCalls = Array.from(calls.entries()).sort((a, b) => a[0] - b[0]).map(([, call]) => call);
+        if (!toolCalls.length) break;
+
+        messages.push({ role: 'assistant', content: stepText || null, tool_calls: toolCalls.map((call) => ({ id: call.id, type: 'function', function: { name: call.name, arguments: call.arguments } })) });
+        for (const call of toolCalls) {
+          totalToolCalls += 1;
+          let result: unknown;
+          try {
+            const args = JSON.parse(call.arguments || '{}') as Record<string, unknown>;
+            send('tool', { name: call.name, status: 'running', arguments: args });
+            result = await runTool(call.name, args, db, user.id, projectId);
+          } catch (error) {
+            result = { error: error instanceof Error ? error.message : 'Tool failed.' };
+          }
+          const resultText = JSON.stringify(result);
+          messages.push({ role: 'tool', tool_call_id: call.id, content: resultText.slice(0, 30000) });
+          send('tool', { name: call.name, status: 'done', result });
+        }
+      }
+
+      if (totalToolCalls >= 48) send('notice', { message: 'The agent reached the tool-call limit for one turn.' });
+      if (!finalText.trim()) finalText = 'Done. I checked the workspace and completed the requested tool operations.';
+      await db.from('messages').insert({ user_id: user.id, conversation_id: conversationId, role: 'assistant', content: finalText });
+      send('done', { conversationId, text: finalText });
+    });
+  } catch (error) {
+    return NextResponse.json({ error: error instanceof Error ? error.message : 'Agent request failed.' }, { status: 500 });
+  }
+}
