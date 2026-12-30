@@ -13,7 +13,6 @@ const presets = [
   { key: 'openrouter', label: 'OpenRouter' },
   { key: 'gateway', label: 'Vercel AI Gateway' },
   { key: 'openai', label: 'OpenAI' },
-  { key: 'anthropic', label: 'Anthropic via Gateway' },
   { key: 'deepseek', label: 'DeepSeek' },
   { key: 'groq', label: 'Groq' },
   { key: 'together', label: 'Together AI' },
