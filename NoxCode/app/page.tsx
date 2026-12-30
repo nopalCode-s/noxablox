@@ -49,6 +49,8 @@ export default function Home() {
   const [modelId, setModelId] = useState('');
   const [apiKey, setApiKey] = useState('');
   const [settingsError, setSettingsError] = useState('');
+  const [previewMode, setPreviewMode] = useState<'code' | 'preview'>('code');
+  const [authSubmitting, setAuthSubmitting] = useState(false);
 
   const loadProjects = useCallback(async () => {
     const response = await fetch('/api/workspace');
@@ -80,7 +82,14 @@ export default function Home() {
 
   useEffect(() => {
     if (!supabase) { setAuthReady(true); return; }
-    supabase.auth.getUser().then(({ data }) => { setUser(data.user as User | null); setAuthReady(true); });
+    supabase.auth.getUser().then(({ data, error }) => {
+      if (error) setAuthMessage(error.message);
+      setUser(data.user as User | null);
+      setAuthReady(true);
+    }).catch((error) => {
+      setAuthMessage(error instanceof Error ? error.message : 'Could not connect to Supabase Auth.');
+      setAuthReady(true);
+    });
     const { data } = supabase.auth.onAuthStateChange((_event, session) => setUser(session?.user as User | null));
     return () => data.subscription.unsubscribe();
   }, [supabase]);
@@ -94,13 +103,29 @@ export default function Home() {
 
   async function handleAuth(event: FormEvent) {
     event.preventDefault();
-    if (!supabase) return;
+    if (!supabase || authSubmitting) return;
     setAuthMessage('');
-    const result = authMode === 'login'
-      ? await supabase.auth.signInWithPassword({ email, password })
-      : await supabase.auth.signUp({ email, password });
-    if (result.error) setAuthMessage(result.error.message);
-    else if (authMode === 'signup' && !result.data.session) setAuthMessage('Check your email to confirm your account, then sign in.');
+    setAuthSubmitting(true);
+    try {
+      if (authMode === 'login') {
+        const { error } = await supabase.auth.signInWithPassword({ email: email.trim(), password });
+        if (error) setAuthMessage(error.message);
+      } else {
+        const { data, error } = await supabase.auth.signUp({ email: email.trim(), password });
+        if (error) {
+          setAuthMessage(error.message);
+        } else if (!data.session) {
+          setAuthMessage('Akun sudah tercatat di Supabase Auth. Buka email untuk konfirmasi, lalu masuk. Profil aplikasi dibuat otomatis setelah akun dibuat.');
+          setAuthMode('login');
+        } else {
+          setAuthMessage('Account created successfully.');
+        }
+      }
+    } catch (error) {
+      setAuthMessage(error instanceof Error ? error.message : 'Authentication request failed. Please try again.');
+    } finally {
+      setAuthSubmitting(false);
+    }
   }
 
   async function createProject() {
@@ -123,7 +148,9 @@ export default function Home() {
         const updated = (data.files || []).find((item: FileItem) => item.path === activeFile.path);
         if (updated) { setActiveFile(updated); setCode(updated.content || ''); }
       }
+      return data.files || [];
     }
+    throw new Error(data.error || 'Could not refresh files.');
   }
 
   async function saveFile() {
@@ -197,39 +224,59 @@ export default function Home() {
       let buffer = '';
       let currentConversation = conversationId;
       function processBlock(block: string) {
-        const lines = block.split('\n');
+        const lines = block.replace(/\r\n/g, '\n').split('\n');
         const eventName = lines.find((line) => line.startsWith('event:'))?.slice(6).trim();
-        const dataLine = lines.find((line) => line.startsWith('data:'))?.slice(5).trim();
-        if (!eventName || !dataLine) return;
-        const payload = JSON.parse(dataLine);
+        const dataLines = lines.filter((line) => line.startsWith('data:')).map((line) => line.slice(5).trim());
+        if (!eventName || !dataLines.length) return;
+        let payload: any;
+        try { payload = JSON.parse(dataLines.join('\n')); } catch { return; }
         if (eventName === 'start') { currentConversation = payload.conversationId; setConversationId(currentConversation); }
+        if (eventName === 'status') setNotice(payload.message || 'Agent is working…');
         if (eventName === 'delta') setMessages((old) => old.map((item, index) => index === old.length - 1 ? { ...item, content: item.content + payload.text } : item));
         if (eventName === 'tool') {
-          const label = payload.name + (payload.status === 'done' ? ' · completed' : ' · running');
+          const result = payload.result || {};
+          const count = Array.isArray(result.files) ? result.files.length : Number(result.count || 0);
+          const label = payload.name + (payload.status === 'done' ? ' · completed' + (count ? ' (' + count + ' files)' : '') : ' · running');
           setMessages((old) => old.map((item, index) => index === old.length - 1 ? { ...item, tools: [...(item.tools || []), label] } : item));
         }
+        if (eventName === 'files') {
+          const count = Array.isArray(payload.files) ? payload.files.length : 0;
+          if (count) setNotice('Saved ' + count + ' file(s) to workspace…');
+        }
         if (eventName === 'error') setNotice(payload.message || 'Agent error.');
-        if (eventName === 'done') { setConversationId(payload.conversationId); }
+        if (eventName === 'notice') setNotice(payload.message || 'Agent notice.');
+        if (eventName === 'done') {
+          setConversationId(payload.conversationId);
+          if (payload.filesWritten) setNotice('Finished · ' + payload.filesWritten + ' file(s) changed.');
+        }
       }
       while (true) {
         const chunk = await reader.read();
         if (chunk.done) break;
         buffer += decoder.decode(chunk.value, { stream: true });
-        const blocks = buffer.split('\n\n');
+        const blocks = buffer.split(/\r?\n\r?\n/);
         buffer = blocks.pop() || '';
         blocks.forEach(processBlock);
       }
+      buffer += decoder.decode();
       if (buffer.trim()) processBlock(buffer);
-      await refreshFiles();
+      const refreshed = await refreshFiles();
+      const htmlEntry = (refreshed || []).find((item: FileItem) => item.kind === 'file' && item.path.toLowerCase() === 'index.html');
+      const primaryEntry = htmlEntry || (refreshed || []).find((item: FileItem) => item.kind === 'file' && /^(app\/page\.(tsx|jsx)|src\/app\.(tsx|jsx)|src\/index\.(tsx|jsx)|index\.html)$/i.test(item.path));
+      if (primaryEntry) {
+        setActiveFile(primaryEntry);
+        setCode(primaryEntry.content || '');
+        setPreviewMode(htmlEntry ? 'preview' : 'code');
+      }
     } catch (error) {
       setNotice(error instanceof Error ? error.message : 'Agent error.');
       setMessages((old) => old.map((item, index) => index === old.length - 1 && !item.content ? { ...item, content: 'I could not finish this request. Check the error above.' } : item));
     } finally { setBusy(false); }
   }
 
-  if (!supabase) return <main className="setup-page"><div className="setup-card"><div className="brand"><div className="brand-mark">N</div><span>NoxCode</span></div><h1>Connect Supabase</h1><p>Set the Supabase URL and publishable/anon key in the Vercel environment variables. Add the server-only service role key and encryption key before using AI providers.</p><p className="muted">Required: NEXT_PUBLIC_SUPABASE_URL, NEXT_PUBLIC_SUPABASE_ANON_KEY, SUPABASE_SERVICE_ROLE_KEY, APP_ENCRYPTION_KEY.</p></div></main>;
+  if (!supabase) return <main className="setup-page"><div className="setup-card"><div className="brand"><div className="brand-mark">N</div><span>NoxCode</span></div><h1>Connect Supabase</h1><p>Set NEXT_PUBLIC_SUPABASE_URL and NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY in Vercel. Provider API keys are encrypted server-side.</p><p className="muted">Required: NEXT_PUBLIC_SUPABASE_URL, NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY, APP_ENCRYPTION_KEY.</p></div></main>;
   if (!authReady) return <main className="setup-page"><div className="setup-card"><h1>NoxCode</h1><p>Loading your workspace…</p></div></main>;
-  if (!user) return <main className="auth-page"><form className="auth-card" onSubmit={handleAuth}><div className="brand"><div className="brand-mark">N</div><span>NoxCode</span></div><h1>{authMode === 'login' ? 'Welcome back' : 'Create your account'}</h1><p>Sign in to open your private AI coding workspace.</p><div className="auth-tabs"><button type="button" className={'btn ' + (authMode === 'login' ? 'primary' : '')} onClick={() => setAuthMode('login')}>Sign in</button><button type="button" className={'btn ' + (authMode === 'signup' ? 'primary' : '')} onClick={() => setAuthMode('signup')}>Create account</button></div><label><span className="field-label">Email</span><input className="field" type="email" required value={email} onChange={(event) => setEmail(event.target.value)} /></label><label><span className="field-label">Password</span><input className="field" type="password" minLength={8} required value={password} onChange={(event) => setPassword(event.target.value)} /></label>{authMessage ? <div className="inline-error">{authMessage}</div> : null}<button className="btn primary" type="submit">{authMode === 'login' ? 'Sign in' : 'Create account'}</button><p className="muted">Authentication is handled by Supabase Auth. Your projects are isolated by account.</p></form></main>;
+  if (!user) return <main className="auth-page"><form className="auth-card" onSubmit={handleAuth}><div className="brand"><div className="brand-mark">N</div><span>NoxCode</span></div><h1>{authMode === 'login' ? 'Welcome back' : 'Create your account'}</h1><p>Sign in to open your private AI coding workspace.</p><div className="auth-tabs"><button type="button" className={'btn ' + (authMode === 'login' ? 'primary' : '')} onClick={() => setAuthMode('login')}>Sign in</button><button type="button" className={'btn ' + (authMode === 'signup' ? 'primary' : '')} onClick={() => setAuthMode('signup')}>Create account</button></div><label><span className="field-label">Email</span><input className="field" type="email" required value={email} onChange={(event) => setEmail(event.target.value)} /></label><label><span className="field-label">Password</span><input className="field" type="password" minLength={8} required value={password} onChange={(event) => setPassword(event.target.value)} /></label>{authMessage ? <div className="inline-error">{authMessage}</div> : null}<button className="btn primary" type="submit" disabled={authSubmitting}>{authSubmitting ? 'Please wait…' : authMode === 'login' ? 'Sign in' : 'Create account'}</button><p className="muted">Authentication is handled by Supabase Auth. Your projects are isolated by account.</p></form></main>;
 
   const sortedFiles = [...files].sort((a, b) => a.path.localeCompare(b.path));
 
@@ -246,7 +293,7 @@ export default function Home() {
         <section className="files-panel"><div className="panel-heading"><span>EXPLORER</span><div className="tiny-actions"><button className="icon-btn" title="New file" onClick={() => createPath('file')}>＋</button><button className="icon-btn" title="New folder" onClick={() => createPath('folder')}>▱</button></div></div>
           {!activeProject ? <div className="empty-state">Create a project to start building.</div> : sortedFiles.length ? sortedFiles.map((file) => <button key={file.path} className={'tree-item ' + (activeFile?.path === file.path ? 'active' : '')} style={{ paddingLeft: (file.path.split('/').length - 1) * 10 + 8 }} onClick={() => { if (file.kind === 'file') { setActiveFile(file); setCode(file.content || ''); } }}><span className="kind-icon">{file.kind === 'directory' ? '▱' : '·'}</span><span className="path-label">{file.path.split('/').slice(-1)[0]}</span></button>) : <div className="empty-state">No files yet. Ask the agent to scaffold your project or create a file with ＋.</div>}
         </section>
-        <section className="editor-panel"><div className="editor-head"><div className="file-tab">{activeFile?.path || 'No file open'}</div><div className="editor-actions">{activeFile ? <><button className="btn ghost" onClick={deleteActiveFile}>Delete</button><button className="btn primary" onClick={saveFile}>Save</button></> : null}</div></div>{activeFile ? <textarea className="editor-area" spellCheck={false} value={code} onChange={(event) => setCode(event.target.value)} /> : <div className="empty-editor"><div><div style={{ fontSize: 24, marginBottom: 10 }}>⌘</div><strong>Project editor</strong><p>Select a file or ask NoxCode to create a project structure.</p></div></div>}</section>
+        <section className="editor-panel"><div className="editor-head"><div className="file-tab">{activeFile?.path || 'No file open'}</div><div className="editor-actions">{activeFile?.path.toLowerCase().endsWith('.html') ? <><button className={'btn ' + (previewMode === 'code' ? 'primary' : 'ghost')} onClick={() => setPreviewMode('code')}>Code</button><button className={'btn ' + (previewMode === 'preview' ? 'primary' : 'ghost')} onClick={() => setPreviewMode('preview')}>Preview</button></> : null}{activeFile ? <><button className="btn ghost" onClick={deleteActiveFile}>Delete</button><button className="btn primary" onClick={saveFile}>Save</button></> : null}</div></div>{activeFile ? previewMode === 'preview' && activeFile.path.toLowerCase().endsWith('.html') ? <iframe className="preview-frame" title="Live HTML preview" srcDoc={code} sandbox="allow-scripts allow-forms allow-modals" referrerPolicy="no-referrer" /> : <textarea className="editor-area" spellCheck={false} value={code} onChange={(event) => setCode(event.target.value)} /> : <div className="empty-editor"><div><div style={{ fontSize: 24, marginBottom: 10 }}>⌘</div><strong>Project editor</strong><p>Select a file or ask NoxCode to create a project structure.</p></div></div>}</section>
         <section className="assistant-panel"><div className="assistant-head"><div><div className="assistant-title">NoxCode Agent</div><div className="muted" style={{ fontSize: 9, marginTop: 3 }}>Read · plan · create · edit · organize</div></div><select className="model-select" value={providerId} onChange={(event) => setProviderId(event.target.value)}><option value="">Choose model</option>{providers.map((provider) => <option key={provider.id} value={provider.id}>{provider.label} · {provider.model_id}</option>)}</select></div>
           <div className="chat-log">{messages.length === 0 ? <div className="welcome"><strong>What are we building?</strong>Describe a feature, bug, or project. The agent can inspect the workspace and create or edit files directly.</div> : messages.map((item, index) => <div key={index} className={'message ' + item.role}>{item.content || (busy && item.role === 'assistant' ? 'Thinking…' : '')}{(item.tools || []).map((tool, toolIndex) => <div key={toolIndex} className="tool-chip" style={{ marginTop: 7 }}>{tool}</div>)}</div>)}</div>
           <form className="chat-compose" onSubmit={sendMessage}><textarea className="prompt-input" value={prompt} onChange={(event) => setPrompt(event.target.value)} placeholder={providers.length ? 'Ask the agent to build, edit, or explain…' : 'Add an AI provider in Model settings first…'} disabled={!activeProject || !providers.length || busy} /><div className="compose-foot"><span>{notice || (busy ? 'Agent is working…' : activeProject ? 'Changes are saved to your workspace' : 'Create or select a project')}</span><button className="btn primary" type="submit" disabled={!prompt.trim() || !activeProject || !providerId || busy}>{busy ? 'Working…' : 'Send ↗'}</button></div></form>
