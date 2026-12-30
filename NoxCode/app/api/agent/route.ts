@@ -129,6 +129,33 @@ async function runTool(name: string, args: Record<string, unknown>, db: Awaited<
   return { error: 'Unknown tool: ' + name };
 }
 
+
+function looksLikeBuildRequest(prompt: string) {
+  return /\b(build|create|make|generate|implement|scaffold|develop|website|web app|dashboard|landing page|e-?commerce|online store|shop|storefront|buat|bikin|buatkan|bangun|implementasikan|toko online|aplikasi|situs)\b/i.test(prompt);
+}
+
+function parseFileBundle(raw: string): Array<{ path: string; content: string }> | null {
+  const candidates = [raw.trim()];
+  const fenced = raw.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  if (fenced?.[1]) candidates.push(fenced[1].trim());
+  const first = raw.indexOf('{');
+  const last = raw.lastIndexOf('}');
+  if (first >= 0 && last > first) candidates.push(raw.slice(first, last + 1));
+  for (const candidate of candidates) {
+    try {
+      const parsed = JSON.parse(candidate);
+      if (!Array.isArray(parsed?.files)) continue;
+      const files = parsed.files
+        .filter((item: any) => item && typeof item.path === 'string' && typeof item.content === 'string')
+        .map((item: any) => ({ path: item.path, content: item.content }));
+      if (files.length) return files.slice(0, 24);
+    } catch {
+      // Try the next possible JSON envelope.
+    }
+  }
+  return null;
+}
+
 function sseResponse(run: (send: (event: string, payload: unknown) => void) => Promise<void>) {
   const encoder = new TextEncoder();
   const stream = new ReadableStream<Uint8Array>({
@@ -273,7 +300,55 @@ export async function POST(request: NextRequest) {
         const toolCalls = Array.from(calls.entries()).sort((a, b) => a[0] - b[0]).map(([, call]) => call);
         if (!toolCalls.length) {
           if (filesWritten === 0 && looksLikeBuildRequest(prompt)) {
-            send('error', { message: 'Model returned text but no file tool call. This turn did not modify the workspace; retry once or choose a model with working tool-calling support.' });
+            send('status', { message: 'No file action came back; trying structured file generation…' });
+            let bundle = parseFileBundle(finalText);
+            if (!bundle) {
+              try {
+                const fallbackResponse = await fetch(provider.base_url.replace(/\/+$/, '') + '/chat/completions', {
+                  method: 'POST',
+                  headers: { Authorization: 'Bearer ' + apiKey, 'Content-Type': 'application/json' },
+                  body: JSON.stringify({
+                    model: provider.model_id,
+                    messages: [
+                      {
+                        role: 'system',
+                        content: 'Generate complete application files for the request. Return ONLY JSON: {"files":[{"path":"index.html","content":"..."}]}. No markdown, no commentary. The files must be complete, useful, and functional. For unspecified web apps, use a self-contained index.html with inline CSS and JavaScript. For e-commerce, implement search, category filters, cart add/remove/quantity, totals, localStorage persistence, and validated demo checkout. No TODOs or fake buttons. Do not claim payment is processed.',
+                      },
+                      { role: 'user', content: prompt },
+                    ],
+                    temperature: 0.2,
+                    max_tokens: 5000,
+                    response_format: { type: 'json_object' },
+                    stream: false,
+                  }),
+                  signal: AbortSignal.timeout(18000),
+                });
+                if (fallbackResponse.ok) {
+                  const fallbackJson = await fallbackResponse.json();
+                  const fallbackContent = String(fallbackJson?.choices?.[0]?.message?.content || '');
+                  bundle = parseFileBundle(fallbackContent);
+                } else {
+                  const detail = (await fallbackResponse.text()).slice(0, 500);
+                  send('error', { message: 'Structured generation failed (' + fallbackResponse.status + '): ' + detail });
+                }
+              } catch (fallbackError) {
+                send('error', { message: fallbackError instanceof Error ? fallbackError.message : 'Structured generation failed.' });
+              }
+            }
+            if (bundle?.length) {
+              try {
+                const saved = await runTool('write_files', { files: bundle }, db, user.id, projectId);
+                const savedFiles = Array.isArray(saved.files) ? saved.files as Array<{ path: string; bytes?: number }> : [];
+                filesWritten += savedFiles.length;
+                send('tool', { name: 'write_files', status: 'done', result: saved });
+                send('files', { files: savedFiles });
+                if (!finalText.trim()) finalText = 'Created ' + savedFiles.length + ' project file(s) from the generated source.';
+              } catch (saveError) {
+                send('error', { message: saveError instanceof Error ? saveError.message : 'Could not save generated files.' });
+              }
+            } else {
+              send('error', { message: 'The model did not return valid project files. The workspace was not changed. Try again with a tool-capable model or a simpler request.' });
+            }
           }
           break;
         }
