@@ -193,13 +193,14 @@ export async function POST(request: NextRequest) {
       const messages = baseMessages.slice();
       let finalText = '';
       let totalToolCalls = 0;
+      let filesWritten = 0;
 
       for (let step = 0; step < 8; step++) {
         const response = await fetch(provider.base_url.replace(/\/+$/, '') + '/chat/completions', {
           method: 'POST',
           headers: { Authorization: 'Bearer ' + apiKey, 'Content-Type': 'application/json' },
-          body: JSON.stringify({ model: provider.model_id, messages, tools: toolSpecs, tool_choice: 'auto', temperature: 0.2, stream: true }),
-          signal: AbortSignal.timeout(55000),
+          body: JSON.stringify({ model: provider.model_id, messages, tools: toolSpecs, tool_choice: looksLikeBuildRequest(prompt) && filesWritten === 0 ? 'required' : 'auto', temperature: 0.15, max_tokens: 6000, stream: true }),
+          signal: AbortSignal.timeout(45000),
         });
         if (!response.ok) {
           const detail = (await response.text()).slice(0, 700);
@@ -244,8 +245,38 @@ export async function POST(request: NextRequest) {
             }
           }
         }
+        buffer += decoder.decode();
+        if (buffer.trim().startsWith('data:')) {
+          const raw = buffer.trim().slice(5).trim();
+          if (raw && raw !== '[DONE]') {
+            try {
+              const packet = JSON.parse(raw);
+              const delta = packet?.choices?.[0]?.delta;
+              if (typeof delta?.content === 'string') {
+                stepText += delta.content;
+                finalText += delta.content;
+                send('delta', { text: delta.content });
+              }
+              if (Array.isArray(delta?.tool_calls)) {
+                for (const item of delta.tool_calls) {
+                  const index = Number(item.index || 0);
+                  const current = calls.get(index) || { id: '', name: '', arguments: '' };
+                  if (item.id) current.id = item.id;
+                  if (item.function?.name) current.name += item.function.name;
+                  if (item.function?.arguments) current.arguments += item.function.arguments;
+                  calls.set(index, current);
+                }
+              }
+            } catch { /* Ignore an incomplete terminal frame. */ }
+          }
+        }
         const toolCalls = Array.from(calls.entries()).sort((a, b) => a[0] - b[0]).map(([, call]) => call);
-        if (!toolCalls.length) break;
+        if (!toolCalls.length) {
+          if (filesWritten === 0 && looksLikeBuildRequest(prompt)) {
+            send('error', { message: 'Model returned text but no file tool call. This turn did not modify the workspace; retry once or choose a model with working tool-calling support.' });
+          }
+          break;
+        }
 
         messages.push({ role: 'assistant', content: stepText || null, tool_calls: toolCalls.map((call) => ({ id: call.id, type: 'function', function: { name: call.name, arguments: call.arguments } })) });
         for (const call of toolCalls) {
@@ -262,7 +293,9 @@ export async function POST(request: NextRequest) {
           messages.push({ role: 'tool', tool_call_id: call.id, content: resultText.slice(0, 30000) });
           send('tool', { name: call.name, status: 'done', result });
           if (Array.isArray((result as Record<string, unknown>).files)) {
-            send('files', { files: (result as { files: unknown[] }).files });
+            const savedFiles = (result as { files: unknown[] }).files;
+            filesWritten += savedFiles.length;
+            send('files', { files: savedFiles });
           } else if (typeof (result as Record<string, unknown>).path === 'string' && (result as Record<string, unknown>).ok) {
             send('files', { files: [{ path: (result as { path: string }).path }] });
           }
@@ -272,7 +305,7 @@ export async function POST(request: NextRequest) {
       if (totalToolCalls >= 48) send('notice', { message: 'The agent reached the tool-call limit for one turn.' });
       if (!finalText.trim()) finalText = filesWritten > 0 ? 'Created ' + filesWritten + ' file operation(s). The workspace has been updated.' : 'The model did not create any files. It returned no write_file/write_files tool calls.';
       await db.from('messages').insert({ user_id: user.id, conversation_id: conversationId, role: 'assistant', content: finalText });
-      send('done', { conversationId, text: finalText });
+      send('done', { conversationId, text: finalText, filesWritten });
     });
   } catch (error) {
     return NextResponse.json({ error: error instanceof Error ? error.message : 'Agent request failed.' }, { status: 500 });
