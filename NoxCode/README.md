@@ -35,7 +35,7 @@ Set these in Vercel for Production, Preview, and Development:
 
 Open Model settings, choose a provider, enter its API key and exact model ID from that provider's current model list, then save it. API keys are encrypted before storage and are never returned to the browser. A provider may be added more than once to keep separate model presets.
 
-For Anthropic or Google models, use a gateway such as OpenRouter or Vercel AI Gateway and enter the gateway's model ID. The first version intentionally accepts a fixed list of HTTPS hosts to avoid turning custom endpoints into a server-side request forgery (SSRF) path.
+For Anthropic or Google models, choose OpenRouter or Vercel AI Gateway and enter that gateway's exact model ID. The first version intentionally accepts a fixed list of HTTPS hosts to avoid turning custom endpoints into a server-side request forgery (SSRF) path.
 
 ## Deploy on Vercel
 
