@@ -74,8 +74,17 @@ export default function Home() {
     if (!response.ok) throw new Error(data.error || 'Could not load workspace.');
     setActiveProject(data.project);
     setFiles(data.files || []);
-    setActiveFile(null);
-    setCode('');
+    const htmlEntry = (data.files || []).find((item: FileItem) => item.kind === 'file' && item.path.toLowerCase() === 'index.html')
+      || (data.files || []).find((item: FileItem) => item.kind === 'file' && item.path.toLowerCase().endsWith('/index.html'));
+    if (htmlEntry) {
+      setActiveFile(htmlEntry);
+      setCode(htmlEntry.content || '');
+      setPreviewMode('preview');
+    } else {
+      setActiveFile(null);
+      setCode('');
+      setPreviewMode('code');
+    }
     setMessages([]);
     setConversationId('');
   }, []);
