@@ -217,6 +217,110 @@ export async function POST(request: NextRequest) {
 
     return sseResponse(async (send) => {
       send('start', { conversationId, model: provider.model_id, provider: provider.label });
+
+      // Build requests use one structured generation call instead of a slow multi-turn
+      // tool loop. This prevents free models that only narrate/list files from timing out.
+      if (looksLikeBuildRequest(prompt)) {
+        send('status', { message: 'Generating complete project files…' });
+        const { data: existingFiles, error: filesError } = await db.from('project_files')
+          .select('path,kind,content')
+          .eq('project_id', projectId)
+          .eq('user_id', user.id)
+          .order('path')
+          .limit(16);
+        if (filesError) throw filesError;
+
+        let contextBudget = 42000;
+        const projectContext = (existingFiles || []).map((file) => {
+          const raw = String(file.content || '');
+          const content = raw.slice(0, Math.min(raw.length, contextBudget, 7000));
+          contextBudget -= content.length;
+          return { path: file.path, kind: file.kind, content };
+        }).filter((file) => file.kind === 'directory' || file.content.length > 0);
+
+        const generationPrompt = [
+          'Build or modify the requested software project now. Return ONLY a valid JSON object with this exact shape:',
+          '{"files":[{"path":"index.html","content":"complete source code"}],"summary":"short description"}',
+          'Each file must contain real, complete, functional source code. Never return empty files, TODO placeholders, or fake buttons.',
+          'When the user requests a web app but does not choose a framework, create a complete standalone index.html with inline CSS and JavaScript; do not require npm packages or a build step.',
+          'For e-commerce, implement a polished responsive storefront with product cards, search, category filters, product details, add/remove cart, quantity controls, subtotal and total, persistent cart via localStorage, validated demo checkout, and order confirmation. Every visible control must work.',
+          'If there is existing project code, preserve its design and functionality while modifying the relevant files. Only include files that should be created or replaced.',
+          'Use relative local paths. Limit output to 12 files. No markdown fences and no commentary outside JSON.',
+          '',
+          'Project name: ' + project.name,
+          'Existing workspace files (content is truncated where needed):',
+          JSON.stringify(projectContext),
+          '',
+          'User request:',
+          prompt,
+        ].join('\n');
+
+        const generationResponse = await fetch(provider.base_url.replace(/\\/+$/, '') + '/chat/completions', {
+          method: 'POST',
+          headers: { Authorization: 'Bearer ' + apiKey, 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            model: provider.model_id,
+            messages: [
+              { role: 'system', content: 'You are NoxCode, a full-stack software engineer. Produce complete source files as strict JSON. Output JSON only.' },
+              { role: 'user', content: generationPrompt },
+            ],
+            response_format: { type: 'json_object' },
+            temperature: 0.2,
+            max_tokens: 6000,
+            stream: false,
+          }),
+          signal: AbortSignal.timeout(44000),
+        });
+
+        if (!generationResponse.ok) {
+          const detail = (await generationResponse.text()).slice(0, 700);
+          throw new Error('Model generation failed (' + generationResponse.status + '): ' + detail);
+        }
+
+        const generationData = await generationResponse.json();
+        const messageContent = generationData?.choices?.[0]?.message?.content;
+        const generatedText = typeof messageContent === 'string'
+          ? messageContent
+          : Array.isArray(messageContent)
+            ? messageContent.map((part: any) => typeof part?.text === 'string' ? part.text : '').join('')
+            : '';
+        const bundle = parseFileBundle(generatedText);
+        if (!bundle?.length) {
+          throw new Error('Model returned no valid files. This provider/model may not support JSON output. Try another OpenRouter model and retry.');
+        }
+
+        send('status', { message: 'Saving ' + bundle.length + ' project file(s)…' });
+        const saved = await runTool('write_files', { files: bundle }, db, user.id, projectId);
+        const savedFiles = Array.isArray(saved.files) ? saved.files as Array<{ path: string; bytes?: number }> : [];
+        if (!savedFiles.length) throw new Error('The model returned files, but none were saved to the workspace.');
+
+        const savedPaths = savedFiles.map((file) => file.path);
+        const { data: verification, error: verifyError } = await db.from('project_files')
+          .select('path,kind,content')
+          .eq('project_id', projectId)
+          .eq('user_id', user.id)
+          .in('path', savedPaths);
+        if (verifyError) throw verifyError;
+        const verifiedPaths = new Set((verification || []).filter((row) => row.kind === 'file' && String(row.content || '').length > 0).map((row) => row.path));
+        const missing = savedPaths.filter((path) => !verifiedPaths.has(path));
+        if (missing.length) throw new Error('Some generated files did not persist: ' + missing.join(', '));
+
+        const parsedOutput = (() => {
+          try { return JSON.parse(generatedText); } catch { return null; }
+        })();
+        const summary = typeof parsedOutput?.summary === 'string' ? parsedOutput.summary : 'Generated and saved ' + savedFiles.length + ' file(s).';
+        await db.from('messages').insert({
+          user_id: user.id,
+          conversation_id: conversationId,
+          role: 'assistant',
+          content: summary + '\\n\\nFiles saved:\\n' + savedFiles.map((file) => '- ' + file.path).join('\\n'),
+        });
+        send('tool', { name: 'write_files', status: 'done', result: { ok: true, files: savedFiles } });
+        send('files', { files: savedFiles });
+        send('done', { conversationId, text: summary, filesWritten: savedFiles.length });
+        return;
+      }
+
       const messages = baseMessages.slice();
       let finalText = '';
       let totalToolCalls = 0;
