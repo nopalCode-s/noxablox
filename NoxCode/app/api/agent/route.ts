@@ -13,6 +13,7 @@ const toolSpecs = [
   { type: 'function', function: { name: 'list_files', description: 'List the files and folders in the current project. Use this before editing an unfamiliar project.', parameters: { type: 'object', properties: {}, additionalProperties: false } } },
   { type: 'function', function: { name: 'read_file', description: 'Read the complete text content of a project file.', parameters: { type: 'object', properties: { path: { type: 'string', description: 'Workspace-relative path.' } }, required: ['path'], additionalProperties: false } } },
   { type: 'function', function: { name: 'write_file', description: 'Create a new file or replace the contents of an existing file. Parent folders are created as folder entries automatically.', parameters: { type: 'object', properties: { path: { type: 'string' }, content: { type: 'string' } }, required: ['path', 'content'], additionalProperties: false } } },
+  { type: 'function', function: { name: 'write_files', description: 'Write a complete set of application files in one call. Use this for multi-file apps. Each file must contain complete working source, not placeholders. Parent folders are created automatically.', parameters: { type: 'object', properties: { files: { type: 'array', minItems: 1, maxItems: 24, items: { type: 'object', properties: { path: { type: 'string' }, content: { type: 'string' } }, required: ['path', 'content'], additionalProperties: false } } }, required: ['files'], additionalProperties: false } } },
   { type: 'function', function: { name: 'create_folder', description: 'Create a folder in the project workspace.', parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'], additionalProperties: false } } },
   { type: 'function', function: { name: 'delete_path', description: 'Delete a file or folder and its descendants from the project. Use only when the user requested deletion or the task clearly requires removing generated files.', parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'], additionalProperties: false } } },
   { type: 'function', function: { name: 'move_path', description: 'Move or rename a file or folder while preserving its descendants.', parameters: { type: 'object', properties: { from: { type: 'string' }, to: { type: 'string' } }, required: ['from', 'to'], additionalProperties: false } } },
@@ -46,7 +47,44 @@ async function runTool(name: string, args: Record<string, unknown>, db: Awaited<
     }
     const { error } = await db.from('project_files').upsert({ user_id: userId, project_id: projectId, path, kind: 'file', content, updated_at: new Date().toISOString() }, { onConflict: 'project_id,path' });
     if (error) throw error;
-    return { ok: true, path, bytes: new TextEncoder().encode(content).byteLength };
+    return { ok: true, files: [{ path, bytes: new TextEncoder().encode(content).byteLength }] };
+  }
+
+  if (name === 'write_files') {
+    const incoming = Array.isArray(args.files) ? args.files : [];
+    if (!incoming.length || incoming.length > 24) throw new Error('write_files accepts 1 to 24 files.');
+    const files = incoming.map((entry) => {
+      if (!entry || typeof entry !== 'object') throw new Error('Each file needs a path and content.');
+      const file = entry as Record<string, unknown>;
+      const path = normalizeWorkspacePath(String(file.path || ''));
+      const content = String(file.content ?? '');
+      assertTextSize(content);
+      return { path, content };
+    });
+    if (new Set(files.map((file) => file.path)).size !== files.length) throw new Error('Duplicate paths are not allowed in a batch.');
+    const folderPaths = new Set<string>();
+    for (const file of files) {
+      const parts = file.path.split('/');
+      for (let i = 1; i < parts.length; i++) folderPaths.add(parts.slice(0, i).join('/'));
+    }
+    if (folderPaths.size) {
+      const folders = Array.from(folderPaths).map((path) => ({
+        user_id: userId, project_id: projectId, path, kind: 'directory', content: '',
+      }));
+      const { error: folderError } = await db.from('project_files').upsert(folders, {
+        onConflict: 'project_id,path', ignoreDuplicates: true,
+      });
+      if (folderError) throw folderError;
+    }
+    const rows = files.map((file) => ({
+      user_id: userId, project_id: projectId, path: file.path, kind: 'file',
+      content: file.content, updated_at: new Date().toISOString(),
+    }));
+    const { error } = await db.from('project_files').upsert(rows, { onConflict: 'project_id,path' });
+    if (error) throw error;
+    return { ok: true, files: files.map((file) => ({
+      path: file.path, bytes: new TextEncoder().encode(file.content).byteLength,
+    })) };
   }
 
   if (name === 'create_folder') {
@@ -145,7 +183,7 @@ export async function POST(request: NextRequest) {
 
     const apiKey = decryptSecret(provider.api_key_encrypted);
     const baseMessages: Array<Record<string, unknown>> = [
-      { role: 'system', content: 'You are NoxCode, a careful software engineering agent. Work directly in the user workspace using tools. First inspect files when context is missing. Make small, coherent changes, create folders before large structures, and use read_file before modifying existing files. Do not claim a file was changed unless a write_file tool succeeded. Explain your plan briefly, then do the work. Never delete files unless the user requested it or the task clearly requires it. Workspace project: ' + project.name + '. Keep files concise and avoid unnecessary dependencies.' },
+      { role: 'system', content: 'You are NoxCode, an autonomous software engineering agent that MUST make real changes in the workspace. Do not merely explain a plan. For any request to build, create, implement, scaffold, or fix an app, call write_files (preferred for multiple files) or write_file and provide complete source code. You do NOT have a terminal, shell, package installer, or arbitrary command execution; never pretend to run commands. When the user asks for a website without specifying a framework, create a complete standalone index.html with inline CSS and JavaScript so it can be previewed in the browser. For an e-commerce store, implement a polished responsive catalog, search, category filters, working add-to-cart, quantity controls, remove-from-cart, totals, localStorage cart persistence, and a validated demo checkout with order confirmation. Do not claim payment is processed. No empty files, TODO placeholders, fake buttons, or dead UI. Inspect existing files when relevant, implement the complete result, list_files and read the main file to verify, then describe what changed. Never delete files unless asked. Project: ' + project.name + '.' },
       ...((history || []).filter((item) => item.role === 'user' || item.role === 'assistant').map((item) => ({ role: item.role, content: item.content }))),
       { role: 'user', content: prompt },
     ];
@@ -223,11 +261,16 @@ export async function POST(request: NextRequest) {
           const resultText = JSON.stringify(result);
           messages.push({ role: 'tool', tool_call_id: call.id, content: resultText.slice(0, 30000) });
           send('tool', { name: call.name, status: 'done', result });
+          if (Array.isArray((result as Record<string, unknown>).files)) {
+            send('files', { files: (result as { files: unknown[] }).files });
+          } else if (typeof (result as Record<string, unknown>).path === 'string' && (result as Record<string, unknown>).ok) {
+            send('files', { files: [{ path: (result as { path: string }).path }] });
+          }
         }
       }
 
       if (totalToolCalls >= 48) send('notice', { message: 'The agent reached the tool-call limit for one turn.' });
-      if (!finalText.trim()) finalText = 'Done. I checked the workspace and completed the requested tool operations.';
+      if (!finalText.trim()) finalText = filesWritten > 0 ? 'Created ' + filesWritten + ' file operation(s). The workspace has been updated.' : 'The model did not create any files. It returned no write_file/write_files tool calls.';
       await db.from('messages').insert({ user_id: user.id, conversation_id: conversationId, role: 'assistant', content: finalText });
       send('done', { conversationId, text: finalText });
     });
