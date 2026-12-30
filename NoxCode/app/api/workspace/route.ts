@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { requireUser } from '@/lib/auth';
-import { getAdminDb } from '@/lib/supabase/admin';
+import { getUserDb } from '@/lib/supabase/admin';
 
 export const runtime = 'nodejs';
 
@@ -8,7 +8,7 @@ export async function GET(request: NextRequest) {
   try {
     const user = await requireUser();
     if (!user) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
-    const db = getAdminDb();
+    const db = await getUserDb();
     const projectId = request.nextUrl.searchParams.get('projectId');
 
     if (!projectId) {
@@ -35,7 +35,7 @@ export async function POST(request: NextRequest) {
     const body = await request.json();
     const name = String(body.name || '').trim().slice(0, 64);
     if (!name) return NextResponse.json({ error: 'Project name is required.' }, { status: 400 });
-    const db = getAdminDb();
+    const db = await getUserDb();
     const { data: project, error } = await db.from('projects').insert({ user_id: user.id, name }).select('id,name').single();
     if (error) throw error;
     await db.from('project_files').insert({
