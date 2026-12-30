@@ -21,7 +21,8 @@ export async function GET() {
   try {
     const user = await requireUser();
     if (!user) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
-    const { data, error } = await await getUserDb().from('ai_providers').select('id,label,provider_key,base_url,model_id,is_default,created_at').eq('user_id', user.id).order('created_at');
+    const db = await getUserDb();
+    const { data, error } = await db.from('ai_providers').select('id,label,provider_key,base_url,model_id,is_default,created_at').eq('user_id', user.id).order('created_at');
     if (error) throw error;
     return NextResponse.json({ providers: data || [] });
   } catch (error) {
@@ -59,7 +60,8 @@ export async function DELETE(request: NextRequest) {
     if (!user) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     const id = request.nextUrl.searchParams.get('id');
     if (!id) return NextResponse.json({ error: 'Provider ID is required.' }, { status: 400 });
-    const { error } = await await getUserDb().from('ai_providers').delete().eq('id', id).eq('user_id', user.id);
+    const db = await getUserDb();
+    const { error } = await db.from('ai_providers').delete().eq('id', id).eq('user_id', user.id);
     if (error) throw error;
     return NextResponse.json({ ok: true });
   } catch (error) {
