@@ -243,10 +243,15 @@ export default function Home() {
           const count = Array.isArray(payload.files) ? payload.files.length : 0;
           if (count) setNotice('Saved ' + count + ' file(s) to workspace…');
         }
-        if (eventName === 'error') setNotice(payload.message || 'Agent error.');
+        if (eventName === 'error') {
+          setNotice(payload.message || 'Agent error.');
+          setMessages((old) => old.map((item, index) => index === old.length - 1 && item.role === 'assistant' && !item.content ? { ...item, content: payload.message || 'Agent error.' } : item));
+        }
         if (eventName === 'notice') setNotice(payload.message || 'Agent notice.');
         if (eventName === 'done') {
           setConversationId(payload.conversationId);
+          const finalMessage = String(payload.text || (payload.filesWritten ? 'Workspace updated.' : 'Task finished without changing files.'));
+          setMessages((old) => old.map((item, index) => index === old.length - 1 && item.role === 'assistant' ? { ...item, content: item.content || finalMessage } : item));
           if (payload.filesWritten) setNotice('Finished · ' + payload.filesWritten + ' file(s) changed.');
         }
       }
