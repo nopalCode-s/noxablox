@@ -266,10 +266,10 @@ export async function POST(request: NextRequest) {
             ],
             response_format: { type: 'json_object' },
             temperature: 0.2,
-            max_tokens: 6000,
+            max_tokens: 1200,
             stream: false,
           }),
-          signal: AbortSignal.timeout(44000),
+          signal: AbortSignal.timeout(48000),
         });
 
         if (!generationResponse.ok) {
@@ -285,7 +285,7 @@ export async function POST(request: NextRequest) {
             ? messageContent.map((part: any) => typeof part?.text === 'string' ? part.text : '').join('')
             : '';
         const bundle = parseFileBundle(generatedText);
-        if (!bundle?.length) {
+        if (!bundle?.length || bundle.some((file) => !file.content.trim())) {
           throw new Error('Model returned no valid files. This provider/model may not support JSON output. Try another OpenRouter model and retry.');
         }
 
