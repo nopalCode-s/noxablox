@@ -78,16 +78,16 @@ alter table public.conversations enable row level security;
 alter table public.messages enable row level security;
 
 drop policy if exists "NoxCode users manage own projects" on public.projects;
-create policy "NoxCode users manage own projects" on public.projects for all to authenticated using ((select auth.uid()) = user_id) with check ((select auth.uid()) = user_id);
+create policy "NoxCode users manage own projects" on public.projects for all to authenticated using ((select auth.uid()) = projects.user_id) with check ((select auth.uid()) = projects.user_id);
 
 drop policy if exists "NoxCode users manage own files" on public.project_files;
-create policy "NoxCode users manage own files" on public.project_files for all to authenticated using ((select auth.uid()) = user_id and exists (select 1 from public.projects p where p.id = project_files.project_id and p.user_id = (select auth.uid()))) with check ((select auth.uid()) = user_id and exists (select 1 from public.projects p where p.id = project_files.project_id and p.user_id = (select auth.uid())));
+create policy "NoxCode users manage own files" on public.project_files for all to authenticated using ((select auth.uid()) = project_files.user_id and exists (select 1 from public.projects p where p.id = project_files.project_id and p.user_id = (select auth.uid()))) with check ((select auth.uid()) = project_files.user_id and exists (select 1 from public.projects p where p.id = project_files.project_id and p.user_id = (select auth.uid())));
 
 drop policy if exists "NoxCode users manage own conversations" on public.conversations;
-create policy "NoxCode users manage own conversations" on public.conversations for all to authenticated using ((select auth.uid()) = user_id and exists (select 1 from public.projects p where p.id = project_files.project_id and p.user_id = (select auth.uid()))) with check ((select auth.uid()) = user_id and exists (select 1 from public.projects p where p.id = project_files.project_id and p.user_id = (select auth.uid())));
+create policy "NoxCode users manage own conversations" on public.conversations for all to authenticated using ((select auth.uid()) = conversations.user_id and exists (select 1 from public.projects p where p.id = conversations.project_id and p.user_id = (select auth.uid()))) with check ((select auth.uid()) = conversations.user_id and exists (select 1 from public.projects p where p.id = conversations.project_id and p.user_id = (select auth.uid())));
 
 drop policy if exists "NoxCode users manage own messages" on public.messages;
-create policy "NoxCode users manage own messages" on public.messages for all to authenticated using ((select auth.uid()) = user_id and exists (select 1 from public.conversations c where c.id = messages.conversation_id and c.user_id = (select auth.uid()))) with check ((select auth.uid()) = user_id and exists (select 1 from public.conversations c where c.id = messages.conversation_id and c.user_id = (select auth.uid())));
+create policy "NoxCode users manage own messages" on public.messages for all to authenticated using ((select auth.uid()) = messages.user_id and exists (select 1 from public.conversations c where c.id = messages.conversation_id and c.user_id = (select auth.uid()))) with check ((select auth.uid()) = messages.user_id and exists (select 1 from public.conversations c where c.id = messages.conversation_id and c.user_id = (select auth.uid())));
 
 -- ai_providers intentionally has RLS enabled and no client policies.
 -- Provider credentials are accessed only by authenticated server routes using the server-only service role key.
