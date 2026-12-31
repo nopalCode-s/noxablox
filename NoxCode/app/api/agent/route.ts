@@ -309,7 +309,10 @@ export async function POST(request: NextRequest) {
 
         send('status', { message: 'Saving ' + bundle.length + ' project file(s)…' });
         const saved = await runTool('write_files', { files: bundle }, db, user.id, projectId);
-        const savedFiles = Array.isArray(saved.files) ? saved.files as Array<{ path: string; bytes?: number }> : [];
+        const savedPayload = saved as { files?: unknown };
+        const savedFiles = Array.isArray(savedPayload.files)
+          ? savedPayload.files as Array<{ path: string; bytes?: number }>
+          : [];
         if (!savedFiles.length) throw new Error('The model returned files, but none were saved to the workspace.');
 
         const savedPaths = savedFiles.map((file) => file.path);
