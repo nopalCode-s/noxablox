@@ -3,7 +3,7 @@ import { requireUser } from '@/lib/auth';
 import { getUserDb } from '@/lib/supabase/admin';
 import { decryptSecret } from '@/lib/crypto';
 import { assertTextSize, normalizeWorkspacePath } from '@/lib/paths';
-import { debugProject, runProjectCommand, startProjectPreview } from '@/lib/sandbox-runtime';
+import { debugProject, installProjectDependencies, runProjectCommand, startProjectPreview } from '@/lib/sandbox-runtime';
 
 export const runtime = 'nodejs';
 export const maxDuration = 300;
@@ -18,7 +18,8 @@ const toolSpecs = [
   { type: 'function', function: { name: 'create_folder', description: 'Create a folder in the project workspace.', parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'], additionalProperties: false } } },
   { type: 'function', function: { name: 'delete_path', description: 'Delete a file or folder and its descendants from the project. Use only when the user requested deletion or the task clearly requires removing generated files.', parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'], additionalProperties: false } } },
   { type: 'function', function: { name: 'move_path', description: 'Move or rename a file or folder while preserving its descendants.', parameters: { type: 'object', properties: { from: { type: 'string' }, to: { type: 'string' } }, required: ['from', 'to'], additionalProperties: false } } },
-  { type: 'function', function: { name: 'run_command', description: 'Run a safe, direct command in the isolated project runtime. Use this for package installation, scripts, tests, and inspecting runtime errors. Do not use shell commands or secrets.', parameters: { type: 'object', properties: { command: { type: 'string', enum: ['npm','npx','node','python','python3','pip','pip3','pytest','uv','git','ls','find','grep','cat','sed','head','tail','pwd','which','tsc','vite'] }, args: { type: 'array', items: { type: 'string' }, maxItems: 30 }, cwd: { type: 'string', description: 'Optional project-relative folder.' } }, required: ['command','args'], additionalProperties: false } } },
+  { type: 'function', function: { name: 'run_command', description: 'Run a safe, direct command in the isolated project runtime for scripts, tests, and inspecting runtime errors. For adding missing npm or Python libraries, use install_dependencies so the dependency is saved in the project manifest and persists across runtime syncs. Do not use shell commands or secrets.', parameters: { type: 'object', properties: { command: { type: 'string', enum: ['npm','npx','node','python','python3','pip','pip3','pytest','uv','git','ls','find','grep','cat','sed','head','tail','pwd','which','tsc','vite'] }, args: { type: 'array', items: { type: 'string' }, maxItems: 30 }, cwd: { type: 'string', description: 'Optional project-relative folder.' } }, required: ['command','args'], additionalProperties: false } } },
+  { type: 'function', function: { name: 'install_dependencies', description: 'Install missing third-party libraries and persist them in the project manifest. Use runtime=node for npm packages and runtime=python for PyPI packages. Use this whenever imports or build errors show a missing module; the isolated sandbox downloads and installs the selected packages automatically.', parameters: { type: 'object', properties: { runtime: { type: 'string', enum: ['node','python'] }, packages: { type: 'array', minItems: 1, maxItems: 20, items: { type: 'string' } }, development: { type: 'boolean' } }, required: ['runtime','packages'], additionalProperties: false } } },
   { type: 'function', function: { name: 'debug_project', description: 'Run project diagnostics in the isolated runtime: production build, TypeScript check, and Python syntax/tests when applicable. Inspect every returned error and fix it.', parameters: { type: 'object', properties: {}, additionalProperties: false } } },
   { type: 'function', function: { name: 'start_preview', description: 'Install project dependencies as needed, start the project dev server in the isolated runtime, and return its live preview URL.', parameters: { type: 'object', properties: {}, additionalProperties: false } } },
 ];
@@ -51,7 +52,13 @@ async function runTool(name: string, args: Record<string, unknown>, db: Awaited<
     }
     const { error } = await db.from('project_files').upsert({ user_id: userId, project_id: projectId, path, kind: 'file', content, updated_at: new Date().toISOString() }, { onConflict: 'project_id,path' });
     if (error) throw error;
-    return { ok: true, files: [{ path, bytes: new TextEncoder().encode(content).byteLength }] };
+    const needsRuntimeSync = /(^|\/)(package\.json|requirements\.txt)$/i.test(path) || /\.(?:html|js|jsx|mjs|cjs|ts|tsx|py)$/i.test(path);
+    let dependencies = null;
+    if (needsRuntimeSync) {
+      try { dependencies = await installProjectDependencies(userId, projectId); }
+      catch (installError) { dependencies = { ok: false, error: installError instanceof Error ? installError.message : 'Dependency installation failed.' }; }
+    }
+    return { ok: true, files: [{ path, bytes: new TextEncoder().encode(content).byteLength }], ...(dependencies ? { dependencies } : {}) };
   }
 
   if (name === 'write_files') {
@@ -86,9 +93,15 @@ async function runTool(name: string, args: Record<string, unknown>, db: Awaited<
     }));
     const { error } = await db.from('project_files').upsert(rows, { onConflict: 'project_id,path' });
     if (error) throw error;
+    const needsRuntimeSync = files.some((file) => /(^|\/)(package\.json|requirements\.txt)$/i.test(file.path) || /\.(?:html|js|jsx|mjs|cjs|ts|tsx|py)$/i.test(file.path));
+    let dependencies = null;
+    if (needsRuntimeSync) {
+      try { dependencies = await installProjectDependencies(userId, projectId); }
+      catch (installError) { dependencies = { ok: false, error: installError instanceof Error ? installError.message : 'Dependency installation failed.' }; }
+    }
     return { ok: true, files: files.map((file) => ({
       path: file.path, bytes: new TextEncoder().encode(file.content).byteLength,
-    })) };
+    })), ...(dependencies ? { dependencies } : {}) };
   }
 
   if (name === 'create_folder') {
@@ -108,6 +121,52 @@ async function runTool(name: string, args: Record<string, unknown>, db: Awaited<
       if (deleteError) throw deleteError;
     }
     return { ok: true, deleted: ids.length, path };
+  }
+
+  if (name === 'install_dependencies') {
+    const runtime = String(args.runtime || '');
+    const packages = Array.isArray(args.packages) ? args.packages.map((item) => String(item).trim()).filter(Boolean) : [];
+    const development = args.development === true;
+    if (!['node', 'python'].includes(runtime)) throw new Error('Choose runtime=node or runtime=python.');
+    if (!packages.length || packages.length > 20) throw new Error('Provide 1 to 20 package names.');
+
+    if (runtime === 'node') {
+      const valid = /^(?:@[a-z0-9][a-z0-9._-]*\/[a-z0-9][a-z0-9._-]*|[a-z0-9][a-z0-9._-]*)(?:@[a-z0-9*.+~^<>=_-]+)?$/i;
+      for (const spec of packages) if (!valid.test(spec)) throw new Error('Invalid npm package specifier: ' + spec);
+      const { data: current, error: readError } = await db.from('project_files').select('content').eq('project_id', projectId).eq('user_id', userId).eq('path', 'package.json').maybeSingle();
+      if (readError) throw readError;
+      let manifest: Record<string, any> = {};
+      try { manifest = current?.content ? JSON.parse(String(current.content)) : {}; }
+      catch { throw new Error('package.json is invalid JSON. Ask the agent to repair it before installing packages.'); }
+      const section = development ? 'devDependencies' : 'dependencies';
+      manifest[section] = manifest[section] && typeof manifest[section] === 'object' ? manifest[section] : {};
+      for (const spec of packages) {
+        const slash = spec.startsWith('@') ? spec.indexOf('/') : -1;
+        const versionAt = spec.indexOf('@', slash >= 0 ? slash + 1 : 0);
+        const name = versionAt >= 0 ? spec.slice(0, versionAt) : spec;
+        const version = versionAt >= 0 ? spec.slice(versionAt + 1) : 'latest';
+        manifest[section][name] = version;
+      }
+      const content = JSON.stringify({ name: manifest.name || 'noxcode-workspace', private: true, ...manifest }, null, 2);
+      const { error } = await db.from('project_files').upsert({ user_id: userId, project_id: projectId, path: 'package.json', kind: 'file', content, updated_at: new Date().toISOString() }, { onConflict: 'project_id,path' });
+      if (error) throw error;
+    } else {
+      const valid = /^[A-Za-z0-9][A-Za-z0-9._-]*(?:\[[A-Za-z0-9_,.-]+\])?(?:\s*(?:===|==|~=|!=|<=|>=|<|>)\s*[A-Za-z0-9.*+!_-]+)?$/;
+      for (const spec of packages) if (!valid.test(spec)) throw new Error('Invalid PyPI requirement: ' + spec);
+      const { data: current, error: readError } = await db.from('project_files').select('content').eq('project_id', projectId).eq('user_id', userId).eq('path', 'requirements.txt').maybeSingle();
+      if (readError) throw readError;
+      const existing = String(current?.content || '').split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+      const existingNames = new Set(existing.map((line) => line.split(/[=<>!~\[]/, 1)[0].toLowerCase()));
+      const merged = existing.slice();
+      for (const spec of packages) {
+        const key = spec.split(/[=<>!~\[]/, 1)[0].toLowerCase();
+        if (!existingNames.has(key)) merged.push(spec);
+      }
+      const content = merged.join('\n') + '\n';
+      const { error } = await db.from('project_files').upsert({ user_id: userId, project_id: projectId, path: 'requirements.txt', kind: 'file', content, updated_at: new Date().toISOString() }, { onConflict: 'project_id,path' });
+      if (error) throw error;
+    }
+    return installProjectDependencies(userId, projectId);
   }
 
   if (name === 'run_command') {
@@ -174,6 +233,23 @@ function parseFileBundle(raw: string): Array<{ path: string; content: string }> 
   return null;
 }
 
+function parseWriteFilesToolBundle(data: any): Array<{ path: string; content: string }> | null {
+  const calls = data?.choices?.[0]?.message?.tool_calls;
+  if (!Array.isArray(calls)) return null;
+  for (const call of calls) {
+    if (call?.function?.name !== 'write_files') continue;
+    try {
+      const args = typeof call.function.arguments === 'string' ? JSON.parse(call.function.arguments) : call.function.arguments;
+      if (!Array.isArray(args?.files)) continue;
+      const files = args.files
+        .filter((item: any) => item && typeof item.path === 'string' && typeof item.content === 'string' && item.content.trim())
+        .map((item: any) => ({ path: item.path, content: item.content }));
+      if (files.length) return files.slice(0, 24);
+    } catch { /* Try the next write_files call. */ }
+  }
+  return null;
+}
+
 function sseResponse(run: (send: (event: string, payload: unknown) => void) => Promise<void>) {
   const encoder = new TextEncoder();
   const stream = new ReadableStream<Uint8Array>({
@@ -228,7 +304,7 @@ export async function POST(request: NextRequest) {
 
     const apiKey = decryptSecret(provider.api_key_encrypted);
     const baseMessages: Array<Record<string, unknown>> = [
-      { role: 'system', content: 'You are NoxCode, an autonomous software engineering agent that MUST make real changes in the workspace. Do not merely explain a plan. For any request to build, create, implement, scaffold, or fix an app, use write_files (preferred for multiple files) or write_file and provide complete source code. You have an isolated Vercel Sandbox runtime with Node.js, npm, Python, pip, Git, and a project workspace. Use run_command for direct commands, debug_project for build/type/syntax/test checks, and start_preview to launch the dev server. These commands execute inside an isolated microVM, not on the main application server. Never claim a command, build, test, or preview succeeded without reading its actual tool result. Do not pass API keys, database credentials, or secrets to the sandbox. When the user asks for an unspecified web app, create complete source files; static HTML projects can use Vite and Three.js. For an e-commerce store, implement a polished responsive catalog, search, category filters, working add-to-cart, quantity controls, remove-from-cart, totals, localStorage cart persistence, and validated demo checkout. Do not claim payment is processed. No empty files, TODO placeholders, fake buttons, or dead UI. Inspect existing files when relevant, implement the complete result, run appropriate diagnostics, fix reported issues, then describe exactly what was changed and tested. Never delete files unless asked. Project: ' + project.name + '.' },
+      { role: 'system', content: 'You are NoxCode, an autonomous software engineering agent that MUST make real changes in the workspace. Do not merely explain a plan. For any request to build, create, implement, scaffold, or fix an app, use write_files (preferred for multiple files) or write_file and provide complete source code. You have an isolated Vercel Sandbox runtime with Node.js, npm, Python, pip, Git, and a project workspace. Use install_dependencies whenever a required npm/PyPI module is missing; it saves the package to package.json or requirements.txt and downloads it into the isolated runtime. New code files and dependency manifests are also synced and dependency-installed automatically after writes. Use run_command for scripts and inspection, debug_project for build/type/syntax/test checks, and start_preview to launch the dev server. These commands execute inside an isolated microVM, not on the main application server. Never claim a command, build, test, or preview succeeded without reading its actual tool result. Do not pass API keys, database credentials, or secrets to the sandbox. When the user asks for an unspecified web app, create complete source files; static HTML projects can use Vite and Three.js. For an e-commerce store, implement a polished responsive catalog, search, category filters, working add-to-cart, quantity controls, remove-from-cart, totals, localStorage cart persistence, and validated demo checkout. Do not claim payment is processed. No empty files, TODO placeholders, fake buttons, or dead UI. Inspect existing files when relevant, implement the complete result, run appropriate diagnostics, fix reported issues, then describe exactly what was changed and tested. Never delete files unless asked. Project: ' + project.name + '.' },
       ...((history || []).filter((item) => item.role === 'user' || item.role === 'assistant').map((item) => ({ role: item.role, content: item.content }))),
       { role: 'user', content: prompt },
     ];
@@ -282,9 +358,8 @@ export async function POST(request: NextRequest) {
               { role: 'system', content: 'You are NoxCode, a full-stack software engineer. Produce complete source files as strict JSON. Output JSON only.' },
               { role: 'user', content: generationPrompt },
             ],
-            response_format: { type: 'json_object' },
             temperature: 0.2,
-            max_tokens: 1200,
+            max_tokens: 6000,
             stream: false,
           }),
           signal: AbortSignal.timeout(48000),
@@ -302,9 +377,47 @@ export async function POST(request: NextRequest) {
           : Array.isArray(messageContent)
             ? messageContent.map((part: any) => typeof part?.text === 'string' ? part.text : '').join('')
             : '';
-        const bundle = parseFileBundle(generatedText);
+        let bundle = parseFileBundle(generatedText);
+        let toolFallbackDiagnostic = '';
         if (!bundle?.length || bundle.some((file) => !file.content.trim())) {
-          throw new Error('Model returned no valid files. This provider/model may not support JSON output. Try another OpenRouter model and retry.');
+          send('status', { message: 'Model did not return a file bundle; retrying with the write_files tool…' });
+          try {
+            const writeFilesTool = toolSpecs.find((item) => item.function.name === 'write_files');
+            const fallbackResponse = await fetch(provider.base_url.replace(/\\/+$/, '') + '/chat/completions', {
+              method: 'POST',
+              headers: { Authorization: 'Bearer ' + apiKey, 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                model: provider.model_id,
+                messages: [
+                  { role: 'system', content: 'You are NoxCode. You MUST create the requested complete project files by calling the write_files function. Do not answer with prose. Include package.json and requirements.txt entries for any third-party libraries used by the source.' },
+                  { role: 'user', content: generationPrompt },
+                ],
+                tools: [writeFilesTool],
+                tool_choice: { type: 'function', function: { name: 'write_files' } },
+                temperature: 0.1,
+                max_tokens: 8000,
+                stream: false,
+              }),
+              signal: AbortSignal.timeout(45000),
+            });
+            if (!fallbackResponse.ok) {
+              toolFallbackDiagnostic = ' Tool-call retry returned HTTP ' + fallbackResponse.status + ': ' + (await fallbackResponse.text()).slice(0, 350);
+            } else {
+              const fallbackData = await fallbackResponse.json();
+              bundle = parseWriteFilesToolBundle(fallbackData);
+              if (!bundle?.length) {
+                const fallbackContent = fallbackData?.choices?.[0]?.message?.content;
+                if (typeof fallbackContent === 'string') bundle = parseFileBundle(fallbackContent);
+              }
+              if (!bundle?.length) toolFallbackDiagnostic = ' Tool-call retry returned no write_files call.';
+            }
+          } catch (fallbackError) {
+            toolFallbackDiagnostic = ' Tool-call retry failed: ' + (fallbackError instanceof Error ? fallbackError.message : 'unknown error');
+          }
+        }
+        if (!bundle?.length || bundle.some((file) => !file.content.trim())) {
+          const finishReason = String(generationData?.choices?.[0]?.finish_reason || 'unknown');
+          throw new Error('Could not extract project files from model ' + provider.model_id + ' (finish_reason: ' + finishReason + '). JSON mode is no longer required; the model must return a {"files":[...]} bundle or support the write_files tool. ' + toolFallbackDiagnostic);
         }
 
         send('status', { message: 'Saving ' + bundle.length + ' project file(s)…' });
