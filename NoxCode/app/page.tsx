@@ -162,42 +162,7 @@ export default function Home() {
   }
 
 
-  useEffect(() => {
-    if (!supabase || !user || !activeProject?.id) {
-      setSyncStatus('offline');
-      return;
-    }
 
-    setSyncStatus('connecting');
-    let refreshTimer: ReturnType<typeof setTimeout> | undefined;
-    const channel = supabase
-      .channel('noxcode-project-files-' + activeProject.id)
-      .on(
-        'postgres_changes',
-        { event: '*', schema: 'public', table: 'project_files', filter: 'project_id=eq.' + activeProject.id },
-        () => {
-          if (refreshTimer) clearTimeout(refreshTimer);
-          refreshTimer = setTimeout(() => {
-            refreshFiles().catch(() => setSyncStatus('reconnecting'));
-          }, 160);
-        }
-      )
-      .subscribe((status) => {
-        if (status === 'SUBSCRIBED') {
-          setSyncStatus('live');
-          setLastSyncedAt(new Date());
-        } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
-          setSyncStatus('reconnecting');
-        } else if (status === 'CLOSED') {
-          setSyncStatus('offline');
-        }
-      });
-
-    return () => {
-      if (refreshTimer) clearTimeout(refreshTimer);
-      void supabase.removeChannel(channel);
-    };
-  }, [supabase, user?.id, activeProject?.id, refreshFiles]);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -262,6 +227,43 @@ export default function Home() {
     }
     return nextFiles;
   }, []);
+
+  useEffect(() => {
+    if (!supabase || !user || !activeProject?.id) {
+      setSyncStatus('offline');
+      return;
+    }
+
+    setSyncStatus('connecting');
+    let refreshTimer: ReturnType<typeof setTimeout> | undefined;
+    const channel = supabase
+      .channel('noxcode-project-files-' + activeProject.id)
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'project_files', filter: 'project_id=eq.' + activeProject.id },
+        () => {
+          if (refreshTimer) clearTimeout(refreshTimer);
+          refreshTimer = setTimeout(() => {
+            refreshFiles().catch(() => setSyncStatus('reconnecting'));
+          }, 160);
+        }
+      )
+      .subscribe((status) => {
+        if (status === 'SUBSCRIBED') {
+          setSyncStatus('live');
+          setLastSyncedAt(new Date());
+        } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
+          setSyncStatus('reconnecting');
+        } else if (status === 'CLOSED') {
+          setSyncStatus('offline');
+        }
+      });
+
+    return () => {
+      if (refreshTimer) clearTimeout(refreshTimer);
+      void supabase.removeChannel(channel);
+    };
+  }, [supabase, user?.id, activeProject?.id, refreshFiles]);
 
   async function saveFile() {
     const project = activeProjectRef.current;
