@@ -164,8 +164,9 @@ async function syncWorkspace(sandbox: Sandbox, db: Awaited<ReturnType<typeof get
     }
   }
 
+  let pipInstall: { exitCode: number; stdout: string; stderr: string } | null = null;
   if (prepared.files.has('requirements.txt')) {
-    const pipInstall = await execute(
+    pipInstall = await execute(
       sandbox,
       'python3',
       ['-m', 'pip', 'install', '--break-system-packages', '--disable-pip-version-check', '-r', 'requirements.txt'],
@@ -183,6 +184,30 @@ async function syncWorkspace(sandbox: Sandbox, db: Awaited<ReturnType<typeof get
     hasHtml: prepared.hasHtml,
     hasJavaScript: prepared.hasJavaScript,
     npmInstalled: Boolean(npmInstall),
+    pythonInstalled: Boolean(pipInstall),
+  };
+}
+
+export async function installProjectDependencies(userId: string, projectId: string) {
+  const db = await getUserDb();
+  const rows = await readWorkspace(db, userId, projectId);
+  const hasInstallableFiles = rows.some((row) => row.path === 'package.json' || row.path === 'requirements.txt' || /\\.(?:html|js|jsx|mjs|cjs|ts|tsx|py)$/i.test(row.path));
+  if (!hasInstallableFiles) {
+    return { ok: true, installed: [], message: 'No dependency manifest or runnable source files were found.' };
+  }
+
+  const sandbox = await getProjectSandbox(userId, projectId);
+  const workspace = await syncWorkspace(sandbox, db, userId, projectId);
+  const installed = [
+    ...(workspace.npmInstalled ? ['Node.js / npm dependencies'] : []),
+    ...(workspace.pythonInstalled ? ['Python / pip dependencies'] : []),
+  ];
+  return {
+    ok: true,
+    installed,
+    npmInstalled: workspace.npmInstalled,
+    pythonInstalled: workspace.pythonInstalled,
+    message: installed.length ? 'Dependencies downloaded and installed in the isolated project runtime.' : 'Runtime synchronized; no package manager manifest needed installation.',
   };
 }
 
