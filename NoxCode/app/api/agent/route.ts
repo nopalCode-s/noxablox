@@ -3,9 +3,10 @@ import { requireUser } from '@/lib/auth';
 import { getUserDb } from '@/lib/supabase/admin';
 import { decryptSecret } from '@/lib/crypto';
 import { assertTextSize, normalizeWorkspacePath } from '@/lib/paths';
+import { debugProject, runProjectCommand, startProjectPreview } from '@/lib/sandbox-runtime';
 
 export const runtime = 'nodejs';
-export const maxDuration = 60;
+export const maxDuration = 300;
 
 const ALLOWED_HOSTS = new Set(['openrouter.ai', 'api.openai.com', 'api.deepseek.com', 'api.groq.com', 'api.together.xyz', 'api.fireworks.ai', 'api.siliconflow.cn', 'api.mistral.ai', 'ai-gateway.vercel.sh']);
 
@@ -17,6 +18,9 @@ const toolSpecs = [
   { type: 'function', function: { name: 'create_folder', description: 'Create a folder in the project workspace.', parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'], additionalProperties: false } } },
   { type: 'function', function: { name: 'delete_path', description: 'Delete a file or folder and its descendants from the project. Use only when the user requested deletion or the task clearly requires removing generated files.', parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'], additionalProperties: false } } },
   { type: 'function', function: { name: 'move_path', description: 'Move or rename a file or folder while preserving its descendants.', parameters: { type: 'object', properties: { from: { type: 'string' }, to: { type: 'string' } }, required: ['from', 'to'], additionalProperties: false } } },
+  { type: 'function', function: { name: 'run_command', description: 'Run a safe, direct command in the isolated project runtime. Use this for package installation, scripts, tests, and inspecting runtime errors. Do not use shell commands or secrets.', parameters: { type: 'object', properties: { command: { type: 'string', enum: ['npm','npx','node','python','python3','pip','pip3','pytest','uv','git','ls','find','grep','cat','sed','head','tail','pwd','which','tsc','vite'] }, args: { type: 'array', items: { type: 'string' }, maxItems: 30 }, cwd: { type: 'string', description: 'Optional project-relative folder.' } }, required: ['command','args'], additionalProperties: false } } },
+  { type: 'function', function: { name: 'debug_project', description: 'Run project diagnostics in the isolated runtime: production build, TypeScript check, and Python syntax/tests when applicable. Inspect every returned error and fix it.', parameters: { type: 'object', properties: {}, additionalProperties: false } } },
+  { type: 'function', function: { name: 'start_preview', description: 'Install project dependencies as needed, start the project dev server in the isolated runtime, and return its live preview URL.', parameters: { type: 'object', properties: {}, additionalProperties: false } } },
 ];
 
 async function runTool(name: string, args: Record<string, unknown>, db: Awaited<ReturnType<typeof getUserDb>>, userId: string, projectId: string) {
@@ -104,6 +108,20 @@ async function runTool(name: string, args: Record<string, unknown>, db: Awaited<
       if (deleteError) throw deleteError;
     }
     return { ok: true, deleted: ids.length, path };
+  }
+
+  if (name === 'run_command') {
+    const command = String(args.command || '');
+    const commandArgs = Array.isArray(args.args) ? args.args.map(String) : [];
+    return runProjectCommand(userId, projectId, command, commandArgs, String(args.cwd || '.'));
+  }
+
+  if (name === 'debug_project') {
+    return debugProject(userId, projectId);
+  }
+
+  if (name === 'start_preview') {
+    return startProjectPreview(userId, projectId);
   }
 
   if (name === 'move_path') {
@@ -210,7 +228,7 @@ export async function POST(request: NextRequest) {
 
     const apiKey = decryptSecret(provider.api_key_encrypted);
     const baseMessages: Array<Record<string, unknown>> = [
-      { role: 'system', content: 'You are NoxCode, an autonomous software engineering agent that MUST make real changes in the workspace. Do not merely explain a plan. For any request to build, create, implement, scaffold, or fix an app, call write_files (preferred for multiple files) or write_file and provide complete source code. You do NOT have a terminal, shell, package installer, or arbitrary command execution; never pretend to run commands. When the user asks for a website without specifying a framework, create a complete standalone index.html with inline CSS and JavaScript so it can be previewed in the browser. For an e-commerce store, implement a polished responsive catalog, search, category filters, working add-to-cart, quantity controls, remove-from-cart, totals, localStorage cart persistence, and a validated demo checkout with order confirmation. Do not claim payment is processed. No empty files, TODO placeholders, fake buttons, or dead UI. Inspect existing files when relevant, implement the complete result, list_files and read the main file to verify, then describe what changed. Never delete files unless asked. Project: ' + project.name + '.' },
+      { role: 'system', content: 'You are NoxCode, an autonomous software engineering agent that MUST make real changes in the workspace. Do not merely explain a plan. For any request to build, create, implement, scaffold, or fix an app, use write_files (preferred for multiple files) or write_file and provide complete source code. You have an isolated Vercel Sandbox runtime with Node.js, npm, Python, pip, Git, and a project workspace. Use run_command for direct commands, debug_project for build/type/syntax/test checks, and start_preview to launch the dev server. These commands execute inside an isolated microVM, not on the main application server. Never claim a command, build, test, or preview succeeded without reading its actual tool result. Do not pass API keys, database credentials, or secrets to the sandbox. When the user asks for an unspecified web app, create complete source files; static HTML projects can use Vite and Three.js. For an e-commerce store, implement a polished responsive catalog, search, category filters, working add-to-cart, quantity controls, remove-from-cart, totals, localStorage cart persistence, and validated demo checkout. Do not claim payment is processed. No empty files, TODO placeholders, fake buttons, or dead UI. Inspect existing files when relevant, implement the complete result, run appropriate diagnostics, fix reported issues, then describe exactly what was changed and tested. Never delete files unless asked. Project: ' + project.name + '.' },
       ...((history || []).filter((item) => item.role === 'user' || item.role === 'assistant').map((item) => ({ role: item.role, content: item.content }))),
       { role: 'user', content: prompt },
     ];
