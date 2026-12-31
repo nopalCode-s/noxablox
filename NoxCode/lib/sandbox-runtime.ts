@@ -166,7 +166,7 @@ async function syncWorkspace(sandbox: Sandbox, db: Awaited<ReturnType<typeof get
     const marker = await execute(sandbox, 'cat', ['.noxcode-node.sha'], WORKSPACE_ROOT, 5000);
     const modules = await execute(sandbox, 'test', ['-d', 'node_modules'], WORKSPACE_ROOT, 5000);
     if (marker.stdout.trim() !== manifestHash || modules.exitCode !== 0) {
-      npmInstall = await execute(sandbox, 'npm', ['install', '--no-audit', '--no-fund'], WORKSPACE_ROOT, 30000);
+      npmInstall = await execute(sandbox, 'npm', ['install', '--no-audit', '--no-fund'], WORKSPACE_ROOT, 18000);
       if (npmInstall.exitCode !== 0) {
         throw new Error('npm install failed or exceeded the 30-second runtime budget.\n' + clip(npmInstall.stderr || npmInstall.stdout, 5000));
       }
@@ -185,7 +185,7 @@ async function syncWorkspace(sandbox: Sandbox, db: Awaited<ReturnType<typeof get
         'python3',
         ['-m', 'pip', 'install', '--break-system-packages', '--disable-pip-version-check', '-r', 'requirements.txt'],
         WORKSPACE_ROOT,
-        30000,
+        18000,
       );
       if (pipInstall.exitCode !== 0) {
         throw new Error('Python dependency installation failed or exceeded the 30-second runtime budget.\n' + clip(pipInstall.stderr || pipInstall.stdout, 5000));
@@ -286,9 +286,9 @@ export async function startProjectPreview(userId: string, projectId: string) {
     args = ['-m', 'flask', '--app', paths.has('app.py') ? 'app:app' : 'main:app', 'run', '--host', '0.0.0.0', '--port', '3000'];
     framework = 'Flask';
   } else if (workspace.hasHtml) {
-    command = 'npm';
-    args = ['run', 'dev', '--', '--host', '0.0.0.0', '--port', '3000'];
-    framework = 'Vite + Three.js';
+    command = 'python3';
+    args = ['-m', 'http.server', '3000', '--bind', '0.0.0.0'];
+    framework = 'Static HTML';
   } else if (paths.has('manage.py')) {
     command = 'python3';
     args = ['manage.py', 'runserver', '0.0.0.0:3000'];
@@ -346,7 +346,7 @@ export async function runProjectCommand(
   const db = await getUserDb();
   const sandbox = await getProjectSandbox(userId, projectId);
   await syncWorkspace(sandbox, db, userId, projectId);
-  const result = await execute(sandbox, command, args, workingDirectory, 25000);
+  const result = await execute(sandbox, command, args, workingDirectory, 15000);
   return { command, args, cwd: relativeCwd || '.', ...result };
 }
 
