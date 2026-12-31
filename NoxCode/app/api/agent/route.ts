@@ -534,21 +534,54 @@ export async function POST(request: NextRequest) {
               finalText = typeof parsed?.summary === 'string'
                 ? parsed.summary
                 : 'Generated and saved ' + savedFiles.length + ' project file(s).';
-              await db.from('messages').insert({
-                user_id: user.id,
-                conversation_id: conversationId,
-                role: 'assistant',
-                content: finalText + '\\n\\nFiles saved:\\n' + savedFiles.map((file) => '- ' + file.path).join('\\n'),
-              });
               send('tool', { name: 'write_files', status: 'done', result: { ok: true, files: savedFiles } });
               send('files', { files: savedFiles });
             } else {
-              const responseText = stepText.trim();
-              throw new Error(
-                responseText
-                  ? 'The selected model answered, but did not return file content or call a file-writing tool. Choose a model that supports tool calling, or ask for one smaller file at a time. No workspace files were changed.'
-                  : 'The selected model returned an empty response. Check the model ID/provider configuration and try again.',
-              );
+              const remainingMs = executionDeadline - Date.now();
+              if (remainingMs < 6000) {
+                throw new Error('The model did not create files or call a file tool, and there is not enough time left for a safe retry. No workspace files were changed.');
+              }
+              send('status', { message: 'Model tidak membuat file lewat tool. Mencoba format file teks…' });
+              const fallbackResponse = await fetch(provider.base_url.replace(/\\/+$/, '') + '/chat/completions', {
+                method: 'POST',
+                headers: { Authorization: 'Bearer ' + apiKey, 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  model: provider.model_id,
+                  messages: [
+                    { role: 'system', content: 'You are NoxCode. Create complete source files for the user request. Return files using this exact format: ## FILE: index.html followed by a fenced code block with the complete file. Use one section for each file and a relative project path. Do not return JSON, prose, plans, or placeholders.' },
+                    { role: 'user', content: prompt },
+                  ],
+                  temperature: 0.15,
+                  max_tokens: 5000,
+                  stream: false,
+                }),
+                signal: AbortSignal.timeout(Math.min(15000, remainingMs - 1000)),
+              });
+              if (!fallbackResponse.ok) {
+                const detail = (await fallbackResponse.text()).slice(0, 700);
+                throw new Error('Model text-file fallback failed (' + fallbackResponse.status + '): ' + detail);
+              }
+              const fallbackData = await fallbackResponse.json();
+              const fallbackText = extractResponseText(fallbackData?.choices?.[0]?.message?.content);
+              const fallbackBundle = parseFileBundle(fallbackText) || parseTextFileBundle(fallbackText);
+              if (!fallbackBundle?.length) {
+                throw new Error(
+                  fallbackText.trim()
+                    ? 'The model returned text, but no valid file sections were found. Try one smaller file at a time or use a model with tool-calling support. No workspace files were changed.'
+                    : 'The model returned an empty response on the file-generation retry. Check the model ID and provider configuration.',
+                );
+              }
+              send('status', { message: 'Saving ' + fallbackBundle.length + ' generated file(s)…' });
+              const saved = await runTool('write_files', { files: fallbackBundle }, db, user.id, projectId);
+              const savedPayload = saved as { files?: unknown };
+              const savedFiles = Array.isArray(savedPayload.files)
+                ? savedPayload.files as Array<{ path: string; bytes?: number }>
+                : [];
+              if (!savedFiles.length) throw new Error('The model returned source, but the workspace did not save any files.');
+              filesWritten += savedFiles.length;
+              finalText = 'Generated and saved ' + savedFiles.length + ' project file(s).';
+              send('tool', { name: 'write_files', status: 'done', result: { ok: true, files: savedFiles } });
+              send('files', { files: savedFiles });
             }
           } else if (stepText.trim()) {
             finalText = stepText.trim();
