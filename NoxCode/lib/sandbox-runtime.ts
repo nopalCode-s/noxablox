@@ -377,25 +377,72 @@ export async function debugProject(userId: string, projectId: string) {
   const db = await getUserDb();
   const sandbox = await getProjectSandbox(userId, projectId);
   const workspace = await syncWorkspace(sandbox, db, userId, projectId);
+
+  // Dependency installation is intentionally a separate phase. A cold install can
+  // take most of the serverless request budget; don't start a full build in that turn.
+  if (workspace.npmInstalled || workspace.pythonInstalled) {
+    const installed = [
+      workspace.npmInstalled ? 'Node.js packages' : '',
+      workspace.pythonInstalled ? 'Python packages' : '',
+    ].filter(Boolean).join(' and ');
+    return {
+      checks: [{
+        name: 'Dependency installation',
+        exitCode: 0,
+        stdout: installed + ' installed and cached successfully.',
+        stderr: '',
+      }],
+      dependencies: workspace.dependencies,
+      passed: 1,
+      failed: 0,
+      success: true,
+      needsDiagnostics: true,
+      message: installed + ' are installed and cached. Run Debug again to execute build, type, and syntax checks.',
+    };
+  }
+
   const checks: Array<{ name: string; exitCode: number; stdout: string; stderr: string }> = [];
   const pkg = workspace.packageJson;
-  const run = async (name: string, command: string, args: string[], timeout = 180000) => {
-    const result = await execute(sandbox, command, args, WORKSPACE_ROOT, timeout);
-    checks.push({ name, ...result });
+  const diagnosticsDeadline = Date.now() + 18000;
+  const run = async (name: string, command: string, args: string[], timeout = 12000) => {
+    const remaining = diagnosticsDeadline - Date.now();
+    if (remaining < 1000) {
+      checks.push({
+        name,
+        exitCode: 124,
+        stdout: 'Skipped because the diagnostic time budget was reached. Run Debug again to continue.',
+        stderr: '',
+      });
+      return;
+    }
+    try {
+      const result = await execute(sandbox, command, args, WORKSPACE_ROOT, Math.min(timeout, remaining));
+      checks.push({ name, ...result });
+    } catch (error) {
+      checks.push({
+        name,
+        exitCode: 124,
+        stdout: '',
+        stderr: error instanceof Error ? error.message : 'Diagnostic command timed out or failed to start.',
+      });
+    }
   };
 
-  if (pkg.scripts?.build) await run('Production build', 'npm', ['run', 'build'], 18000);
-  if (workspace.rows.some((row) => row.path === 'tsconfig.json')) await run('TypeScript check', 'npx', ['tsc', '--noEmit'], 15000);
+  if (pkg.scripts?.build) await run('Production build', 'npm', ['run', 'build'], 11000);
+  if (workspace.rows.some((row) => row.path === 'tsconfig.json')) await run('TypeScript check', 'npx', ['tsc', '--noEmit'], 9000);
   if (workspace.rows.some((row) => /\.py$/i.test(row.path))) {
-    await run('Python syntax check', 'python3', ['-m', 'compileall', '-q', '.'], 10000);
+    await run('Python syntax check', 'python3', ['-m', 'compileall', '-q', '.'], 7000);
   }
   const hasTests = workspace.rows.some((row) => /(^|\/)test[^/]*\.py$|(^|\/)tests\//i.test(row.path));
   if (hasTests && workspace.rows.some((row) => row.path === 'requirements.txt' && /pytest/i.test(row.content || ''))) {
-    await run('Python tests', 'python3', ['-m', 'pytest', '-q'], 15000);
+    await run('Python tests', 'python3', ['-m', 'pytest', '-q'], 7000);
   }
   if (checks.length === 0) {
     const jsFiles = workspace.rows.filter((row) => /\.(?:js|mjs|cjs)$/i.test(row.path)).slice(0, 8);
-    for (const file of jsFiles) await run('Syntax: ' + file.path, 'node', ['--check', file.path], 30000);
+    for (const file of jsFiles) {
+      await run('Syntax: ' + file.path, 'node', ['--check', file.path], 7000);
+      if (Date.now() >= diagnosticsDeadline) break;
+    }
   }
 
   const passed = checks.filter((check) => check.exitCode === 0).length;
@@ -405,5 +452,6 @@ export async function debugProject(userId: string, projectId: string) {
     passed,
     failed: checks.length - passed,
     success: checks.length > 0 && passed === checks.length && Object.values(workspace.dependencies).every((value) => value === 'ready' || value === 'not-needed'),
+    needsDiagnostics: false,
   };
 }
