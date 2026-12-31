@@ -336,6 +336,7 @@ export async function POST(request: NextRequest) {
           'Build or modify the requested software project now. Return ONLY a valid JSON object with this exact shape:',
           '{"files":[{"path":"index.html","content":"complete source code"}],"summary":"short description"}',
           'Each file must contain real, complete, functional source code. Never return empty files, TODO placeholders, or fake buttons.',
+          'Whenever source imports third-party npm or Python libraries, include the correct package.json dependencies or requirements.txt entries. Do not assume external modules are already installed.',
           'When the user requests a web app but does not choose a framework, create a complete standalone index.html with inline CSS and JavaScript; do not require npm packages or a build step.',
           'For e-commerce, implement a polished responsive storefront with product cards, search, category filters, product details, add/remove cart, quantity controls, subtotal and total, persistent cart via localStorage, validated demo checkout, and order confirmation. Every visible control must work.',
           'If there is existing project code, preserve its design and functionality while modifying the relevant files. Only include files that should be created or replaced.',
@@ -584,8 +585,7 @@ export async function POST(request: NextRequest) {
                     ],
                     temperature: 0.2,
                     max_tokens: 5000,
-                    response_format: { type: 'json_object' },
-                    stream: false,
+                            stream: false,
                   }),
                   signal: AbortSignal.timeout(18000),
                 });
