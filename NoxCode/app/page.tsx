@@ -49,7 +49,6 @@ export default function Home() {
   const [modelId, setModelId] = useState('');
   const [apiKey, setApiKey] = useState('');
   const [settingsError, setSettingsError] = useState('');
-  const [previewMode, setPreviewMode] = useState<'code' | 'preview'>('code');
   const [authSubmitting, setAuthSubmitting] = useState(false);
   const [syncStatus, setSyncStatus] = useState<'connecting' | 'live' | 'reconnecting' | 'offline'>('offline');
   const [lastSyncedAt, setLastSyncedAt] = useState<Date | null>(null);
@@ -100,11 +99,11 @@ export default function Home() {
     if (htmlEntry) {
       setActiveFile(htmlEntry);
       setCode(htmlEntry.content || '');
-      setPreviewMode('preview');
+      
     } else {
       setActiveFile(null);
       setCode('');
-      setPreviewMode('code');
+      
     }
     setMessages([]);
     setConversationId('');
@@ -217,7 +216,7 @@ export default function Home() {
       } else if (forceActive || !localDirty) {
         setActiveFile(null);
         setCode('');
-        setPreviewMode('code');
+        
         setRemoteFile(null);
         setRemoteDeleted(false);
       } else {
@@ -302,7 +301,7 @@ export default function Home() {
     setCode(file.content || '');
     setRemoteFile(null);
     setRemoteDeleted(false);
-    setPreviewMode('code');
+    
   }
 
   async function createPath(kind: 'file' | 'folder') {
@@ -319,6 +318,16 @@ export default function Home() {
     if (!response.ok) { setNotice(data.error || 'Create path failed.'); return; }
     await refreshFiles();
     if (kind === 'file') { setActiveFile(data.file); setCode(''); }
+  }
+
+  function openPreview() {
+    if (!activeProject || !activeFile) return;
+    if (isDirty) {
+      setNotice('Save the current file before opening the live preview.');
+      return;
+    }
+    const previewPath = '/preview?projectId=' + encodeURIComponent(activeProject.id);
+    window.open(previewPath, '_blank', 'noopener,noreferrer');
   }
 
   async function deleteActiveFile() {
@@ -417,7 +426,7 @@ export default function Home() {
       if (primaryEntry) {
         setActiveFile(primaryEntry);
         setCode(primaryEntry.content || '');
-        setPreviewMode(htmlEntry ? 'preview' : 'code');
+        
       }
     } catch (error) {
       setNotice(error instanceof Error ? error.message : 'Agent error.');
@@ -478,22 +487,12 @@ export default function Home() {
               {isDirty ? <span className="dirty-indicator" title="Unsaved changes" /> : null}
             </div>
             <div className="editor-actions">
-              {activeFile?.path.toLowerCase().endsWith('.html') ? <div className="view-switch"><button className={previewMode === 'code' ? 'selected' : ''} onClick={() => setPreviewMode('code')}>Code</button><button className={previewMode === 'preview' ? 'selected' : ''} onClick={() => setPreviewMode('preview')}>Preview</button></div> : null}
-              {activeFile ? <><button className="btn ghost" onClick={deleteActiveFile}>Delete</button><button className="btn primary save-button" onClick={saveFile} disabled={!isDirty || saving}>{saving ? 'Saving…' : isDirty ? 'Save' : 'Saved'}</button></> : null}
-            </div>
-          </div>
-          {(remoteFile || remoteDeleted) ? <div className="conflict-banner">
-            <span>{remoteDeleted ? 'This file was deleted in another tab. Your local edits are still here.' : 'This file changed in another tab. Your local edits have been kept.'}</span>
-            <div>
-              {remoteFile ? <button className="conflict-action" onClick={() => { setActiveFile(remoteFile); setCode(remoteFile.content || ''); setRemoteFile(null); setRemoteDeleted(false); }}>Load remote</button> : null}
-              <button className="conflict-action muted-action" onClick={() => { setRemoteFile(null); setRemoteDeleted(false); }}>Keep mine</button>
-            </div>
-          </div> : null}
-          {activeFile ? previewMode === 'preview' && activeFile.path.toLowerCase().endsWith('.html') ? <iframe className="preview-frame" title="Live HTML preview" srcDoc={code} sandbox="allow-scripts allow-forms allow-modals" referrerPolicy="no-referrer" /> : <textarea className="editor-area" spellCheck={false} autoCapitalize="off" autoCorrect="off" value={code} onChange={(event) => setCode(event.target.value)} aria-label={'Code editor: ' + activeFile.path} /> : <div className="empty-editor"><div><div className="empty-editor-icon">⌘</div><strong>Ready when you are</strong><p>Select a file from the explorer, create a new one, or tell the agent what to build.</p></div></div>}
+              <button className="btn preview-launch" onClick={openPreview} disabled={!activeProject || !activeFile || isDirty} title={isDirty ? 'Save changes before previewing' : 'Open a live preview in a new tab'}>Preview ↗</button>
+              {activeFile ? <textarea className="editor-area" spellCheck={false} autoCapitalize="off" autoCorrect="off" value={code} onChange={(event) => setCode(event.target.value)} aria-label={'Code editor: ' + activeFile.path} /> : <div className="empty-editor"><div><div className="empty-editor-icon">⌘</div><strong>Ready when you are</strong><p>Select a file from the explorer, create a new one, or tell the agent what to build.</p></div></div>}
           <div className="editor-statusbar"><span>{activeFile ? (isDirty ? '● Unsaved changes' : '✓ All changes saved') : 'No file selected'}</span><span>{lastSyncedAt ? 'Synced ' + lastSyncedAt.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : 'Waiting for sync'} · Ctrl/⌘ S to save</span></div>
         </section>
-        <section className="assistant-panel"><div className="assistant-head"><div><div className="assistant-title">NoxCode Agent</div><div className="muted" style={{ fontSize: 9, marginTop: 3 }}>Read · plan · create · edit · organize</div></div><select className="model-select" value={providerId} onChange={(event) => setProviderId(event.target.value)}><option value="">Choose model</option>{providers.map((provider) => <option key={provider.id} value={provider.id}>{provider.label} · {provider.model_id}</option>)}</select></div>
-          <div className="chat-log" ref={chatLogRef}>{messages.length === 0 ? <div className="welcome"><div className="welcome-orbit"><span>✦</span></div><strong>What are we building?</strong><p>Describe an idea, feature, or bug. NoxCode can create and update files in this workspace.</p><div className="suggestion-chips"><button type="button" onClick={() => setPrompt('Build a polished responsive landing page for a modern SaaS product.')}>Create a landing page</button><button type="button" onClick={() => setPrompt('Inspect this workspace and fix any obvious bugs without removing existing features.')}>Fix project bugs</button></div></div> : messages.map((item, index) => <div key={index} className={'message ' + item.role}><div className="message-meta"><span>{item.role === 'user' ? 'YOU' : 'NOXCODE AGENT'}</span><span>{item.role === 'assistant' && busy && index === messages.length - 1 ? 'WORKING' : ''}</span></div><div className="message-content">{item.content || (busy && item.role === 'assistant' ? 'Thinking…' : '')}</div>{(item.tools || []).map((tool, toolIndex) => <div key={toolIndex} className="tool-chip">{tool}</div>)}</div>)}</div>
+        <section className="assistant-panel"><div className="assistant-head"><div><div className="assistant-title">NoxCode Agent</div><div className="muted" style={{ fontSize: 9, marginTop: 3 }}>Plan · build · run · debug · verify</div></div><select className="model-select" value={providerId} onChange={(event) => setProviderId(event.target.value)}><option value="">Choose model</option>{providers.map((provider) => <option key={provider.id} value={provider.id}>{provider.label} · {provider.model_id}</option>)}</select></div>
+          <div className="chat-log" ref={chatLogRef}>{messages.length === 0 ? <div className="welcome"><div className="welcome-orbit"><span>✦</span></div><strong>What are we building?</strong><p>Describe an idea, feature, or bug. NoxCode can create and update files in this workspace.</p><div className="suggestion-chips"><button type="button" onClick={() => setPrompt('Build a polished responsive landing page for a modern SaaS product.')}>Create a landing page</button><button type="button" onClick={() => setPrompt('Run the project build, type checks, and Python syntax/tests in the isolated runtime. Fix the errors you find, then rerun the checks and report the actual results.')}>Run project checks</button></div></div> : messages.map((item, index) => <div key={index} className={'message ' + item.role}><div className="message-meta"><span>{item.role === 'user' ? 'YOU' : 'NOXCODE AGENT'}</span><span>{item.role === 'assistant' && busy && index === messages.length - 1 ? 'WORKING' : ''}</span></div><div className="message-content">{item.content || (busy && item.role === 'assistant' ? 'Thinking…' : '')}</div>{(item.tools || []).map((tool, toolIndex) => <div key={toolIndex} className="tool-chip">{tool}</div>)}</div>)}</div>
           <form className="chat-compose" onSubmit={sendMessage}>
             <textarea className="prompt-input" value={prompt} onChange={(event) => setPrompt(event.target.value)} placeholder={providers.length ? 'Ask NoxCode to build, edit, or debug…' : 'Connect a model in settings to get started…'} disabled={!activeProject || !providers.length || busy} />
             <div className="compose-foot"><span className="compose-hint">{notice || (busy ? 'Agent is working…' : activeProject ? 'Enter a task · files sync live' : 'Create or select a project')}</span><button className="btn primary send-button" type="submit" disabled={!prompt.trim() || !activeProject || !providerId || busy}>{busy ? 'Working…' : 'Run task ↗'}</button></div>
