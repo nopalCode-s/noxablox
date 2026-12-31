@@ -221,6 +221,10 @@ export async function startProjectPreview(userId: string, projectId: string) {
       ? ['run', 'dev', '--', '--hostname', '0.0.0.0', '--port', '3000']
       : ['run', 'dev', '--', '--host', '0.0.0.0', '--port', '3000'];
     framework = usesNext ? 'Next.js' : 'Node.js / Vite';
+  } else if (pkg.scripts?.start) {
+    command = 'npm';
+    args = ['start'];
+    framework = 'Node.js application';
   } else if (usesFastApi && hasPythonEntry) {
     command = 'python3';
     args = ['-m', 'uvicorn', paths.has('main.py') ? 'main:app' : 'app:app', '--host', '0.0.0.0', '--port', '3000'];
@@ -248,8 +252,12 @@ export async function startProjectPreview(userId: string, projectId: string) {
   const previewUrl = sandbox.domain(3000);
   const current = await waitForPreview(previewUrl);
   if (current === null) {
-    const runtimeEnv = command === 'npm' && !usesNext
-      ? { __VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS: new URL(previewUrl).hostname }
+    const runtimeEnv = command === 'npm'
+      ? {
+          PORT: '3000',
+          HOST: '0.0.0.0',
+          ...(usesNext ? {} : { __VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS: new URL(previewUrl).hostname }),
+        }
       : undefined;
     await sandbox.runCommand({
       cmd: command,
