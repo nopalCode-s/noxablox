@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { createBrowserClient } from '@supabase/ssr';
 
 type User = { id: string; email?: string };
@@ -51,6 +51,21 @@ export default function Home() {
   const [settingsError, setSettingsError] = useState('');
   const [previewMode, setPreviewMode] = useState<'code' | 'preview'>('code');
   const [authSubmitting, setAuthSubmitting] = useState(false);
+  const [syncStatus, setSyncStatus] = useState<'connecting' | 'live' | 'reconnecting' | 'offline'>('offline');
+  const [lastSyncedAt, setLastSyncedAt] = useState<Date | null>(null);
+  const [fileSearch, setFileSearch] = useState('');
+  const [saving, setSaving] = useState(false);
+  const [remoteFile, setRemoteFile] = useState<FileItem | null>(null);
+  const [remoteDeleted, setRemoteDeleted] = useState(false);
+  const activeProjectRef = useRef<Project | null>(null);
+  const activeFileRef = useRef<FileItem | null>(null);
+  const codeRef = useRef('');
+  const projectLoadRef = useRef(0);
+  const chatLogRef = useRef<HTMLDivElement | null>(null);
+  activeProjectRef.current = activeProject;
+  activeFileRef.current = activeFile;
+  codeRef.current = code;
+  const isDirty = Boolean(activeFile && code !== activeFile.content);
 
   const loadProjects = useCallback(async () => {
     const response = await fetch('/api/workspace');
@@ -69,9 +84,15 @@ export default function Home() {
   }, [providerId]);
 
   const loadProject = useCallback(async (project: Project) => {
+    const currentFile = activeFileRef.current;
+    if (activeProjectRef.current?.id !== project.id && currentFile && codeRef.current !== currentFile.content) {
+      if (!window.confirm('You have unsaved edits. Switch project and discard the local buffer?')) return;
+    }
+    const requestId = ++projectLoadRef.current;
     const response = await fetch('/api/workspace?projectId=' + encodeURIComponent(project.id));
     const data = await response.json();
     if (!response.ok) throw new Error(data.error || 'Could not load workspace.');
+    if (requestId !== projectLoadRef.current) return;
     setActiveProject(data.project);
     setFiles(data.files || []);
     const htmlEntry = (data.files || []).find((item: FileItem) => item.kind === 'file' && item.path.toLowerCase() === 'index.html')
@@ -87,6 +108,9 @@ export default function Home() {
     }
     setMessages([]);
     setConversationId('');
+    setRemoteFile(null);
+    setRemoteDeleted(false);
+    setLastSyncedAt(new Date());
   }, []);
 
   useEffect(() => {
@@ -137,6 +161,59 @@ export default function Home() {
     }
   }
 
+
+  useEffect(() => {
+    if (!supabase || !user || !activeProject?.id) {
+      setSyncStatus('offline');
+      return;
+    }
+
+    setSyncStatus('connecting');
+    let refreshTimer: ReturnType<typeof setTimeout> | undefined;
+    const channel = supabase
+      .channel('noxcode-project-files-' + activeProject.id)
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'project_files', filter: 'project_id=eq.' + activeProject.id },
+        () => {
+          if (refreshTimer) clearTimeout(refreshTimer);
+          refreshTimer = setTimeout(() => {
+            refreshFiles().catch(() => setSyncStatus('reconnecting'));
+          }, 160);
+        }
+      )
+      .subscribe((status) => {
+        if (status === 'SUBSCRIBED') {
+          setSyncStatus('live');
+          setLastSyncedAt(new Date());
+        } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
+          setSyncStatus('reconnecting');
+        } else if (status === 'CLOSED') {
+          setSyncStatus('offline');
+        }
+      });
+
+    return () => {
+      if (refreshTimer) clearTimeout(refreshTimer);
+      void supabase.removeChannel(channel);
+    };
+  }, [supabase, user?.id, activeProject?.id, refreshFiles]);
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's' && activeFile) {
+        event.preventDefault();
+        void saveFile();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [activeFile, code, activeProject, saving]);
+
+  useEffect(() => {
+    chatLogRef.current?.scrollTo({ top: chatLogRef.current.scrollHeight, behavior: 'smooth' });
+  }, [messages]);
+
   async function createProject() {
     const name = window.prompt('Project name');
     if (!name?.trim()) return;
@@ -147,29 +224,83 @@ export default function Home() {
     await loadProject(data.project);
   }
 
-  async function refreshFiles() {
-    if (!activeProject) return;
-    const response = await fetch('/api/workspace?projectId=' + encodeURIComponent(activeProject.id));
+  const refreshFiles = useCallback(async (forceActive = false) => {
+    const project = activeProjectRef.current;
+    if (!project) return [];
+    const response = await fetch('/api/workspace?projectId=' + encodeURIComponent(project.id), { cache: 'no-store' });
     const data = await response.json();
-    if (response.ok) {
-      setFiles(data.files || []);
-      if (activeFile) {
-        const updated = (data.files || []).find((item: FileItem) => item.path === activeFile.path);
-        if (updated) { setActiveFile(updated); setCode(updated.content || ''); }
+    if (!response.ok) throw new Error(data.error || 'Could not refresh files.');
+    if (activeProjectRef.current?.id !== project.id) return [];
+    const nextFiles = (data.files || []) as FileItem[];
+    setFiles(nextFiles);
+    setLastSyncedAt(new Date());
+
+    const current = activeFileRef.current;
+    if (current) {
+      const updated = nextFiles.find((item) => item.path === current.path && item.kind === 'file');
+      const localDirty = codeRef.current !== current.content;
+      if (updated) {
+        setActiveFile(updated);
+        if (forceActive || !localDirty || codeRef.current === updated.content) {
+          setCode(updated.content || '');
+          setRemoteFile(null);
+          setRemoteDeleted(false);
+        } else if (updated.content !== current.content) {
+          setRemoteFile(updated);
+          setRemoteDeleted(false);
+        }
+      } else if (forceActive || !localDirty) {
+        setActiveFile(null);
+        setCode('');
+        setPreviewMode('code');
+        setRemoteFile(null);
+        setRemoteDeleted(false);
+      } else {
+        setRemoteFile(null);
+        setRemoteDeleted(true);
       }
-      return data.files || [];
     }
-    throw new Error(data.error || 'Could not refresh files.');
-  }
+    return nextFiles;
+  }, []);
 
   async function saveFile() {
-    if (!activeProject || !activeFile) return;
-    const response = await fetch('/api/files', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'save_file', projectId: activeProject.id, path: activeFile.path, content: code }) });
-    const data = await response.json();
-    if (!response.ok) { setNotice(data.error || 'Save failed.'); return; }
-    setActiveFile(data.file);
-    setNotice('Saved ' + activeFile.path);
-    await refreshFiles();
+    const project = activeProjectRef.current;
+    const current = activeFileRef.current;
+    if (!project || !current || saving) return;
+    setSaving(true);
+    try {
+      const response = await fetch('/api/files', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'save_file', projectId: project.id, path: current.path, content: codeRef.current }),
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || 'Save failed.');
+      setActiveFile(data.file);
+      setFiles((old) => {
+        const next = old.filter((item) => item.path !== data.file.path);
+        return [...next, data.file].sort((a, b) => a.path.localeCompare(b.path));
+      });
+      setCode(data.file.content || '');
+      setRemoteFile(null);
+      setRemoteDeleted(false);
+      setLastSyncedAt(new Date());
+      setNotice('Saved ' + data.file.path);
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : 'Save failed.');
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  function openFile(file: FileItem) {
+    if (file.kind !== 'file') return;
+    if (isDirty && !window.confirm('Discard the unsaved changes in ' + (activeFile?.path || 'this file') + '?')) return;
+    setActiveFile(file);
+    setCode(file.content || '');
+    setRemoteFile(null);
+    setRemoteDeleted(false);
+    setPreviewMode('code');
   }
 
   async function createPath(kind: 'file' | 'folder') {
@@ -274,7 +405,7 @@ export default function Home() {
       }
       buffer += decoder.decode();
       if (buffer.trim()) processBlock(buffer);
-      const refreshed = await refreshFiles();
+      const refreshed = await refreshFiles(true);
       const htmlEntry = (refreshed || []).find((item: FileItem) => item.kind === 'file' && item.path.toLowerCase() === 'index.html') || (refreshed || []).find((item: FileItem) => item.kind === 'file' && item.path.toLowerCase().endsWith('/index.html'));
       const primaryEntry = htmlEntry || (refreshed || []).find((item: FileItem) => item.kind === 'file' && /^(app\/page\.(tsx|jsx)|src\/app\.(tsx|jsx)|src\/index\.(tsx|jsx)|index\.html)$/i.test(item.path));
       if (primaryEntry) {
@@ -292,7 +423,10 @@ export default function Home() {
   if (!authReady) return <main className="setup-page"><div className="setup-card"><h1>NoxCode</h1><p>Loading your workspace…</p></div></main>;
   if (!user) return <main className="auth-page"><form className="auth-card" onSubmit={handleAuth}><div className="brand"><div className="brand-mark">N</div><span>NoxCode</span></div><h1>{authMode === 'login' ? 'Welcome back' : 'Create your account'}</h1><p>Sign in to open your private AI coding workspace.</p><div className="auth-tabs"><button type="button" className={'btn ' + (authMode === 'login' ? 'primary' : '')} onClick={() => setAuthMode('login')}>Sign in</button><button type="button" className={'btn ' + (authMode === 'signup' ? 'primary' : '')} onClick={() => setAuthMode('signup')}>Create account</button></div><label><span className="field-label">Email</span><input className="field" type="email" required value={email} onChange={(event) => setEmail(event.target.value)} /></label><label><span className="field-label">Password</span><input className="field" type="password" minLength={8} required value={password} onChange={(event) => setPassword(event.target.value)} /></label>{authMessage ? <div className="inline-error">{authMessage}</div> : null}<button className="btn primary" type="submit" disabled={authSubmitting}>{authSubmitting ? 'Please wait…' : authMode === 'login' ? 'Sign in' : 'Create account'}</button><p className="muted">Authentication is handled by Supabase Auth. Your projects are isolated by account.</p></form></main>;
 
-  const sortedFiles = [...files].sort((a, b) => a.path.localeCompare(b.path));
+  const sortedFiles = [...files]
+    .filter((item) => item.path.toLowerCase().includes(fileSearch.trim().toLowerCase()))
+    .sort((a, b) => a.path.localeCompare(b.path));
+  const syncLabel = syncStatus === 'live' ? 'Live sync' : syncStatus === 'connecting' ? 'Connecting…' : syncStatus === 'reconnecting' ? 'Reconnecting…' : 'Offline';
 
   return <main className="app-shell">
     <aside className="sidebar">
@@ -302,15 +436,62 @@ export default function Home() {
     </aside>
 
     <section className="main">
-      <header className="topbar"><div className="top-title"><span className="status-dot" />{activeProject?.name || 'No project selected'}<span className="muted">/</span><span className="muted">Workspace</span></div><div className="top-actions"><span className="badge-text">Web agent · lightweight</span><button className="btn" onClick={() => setShowSettings(true)}>Model settings</button></div></header>
+      <header className="topbar">
+        <div className="top-title">
+          <div className="top-project-mark">N</div>
+          <div className="top-project-copy">
+            <strong>{activeProject?.name || 'No project selected'}</strong>
+            <span>Workspace <span className="crumb-separator">/</span> Editor</span>
+          </div>
+        </div>
+        <div className="top-actions">
+          <span className={'sync-indicator ' + syncStatus}><span className="sync-dot" />{syncLabel}</span>
+          <span className="badge-text">AI workspace</span>
+          <button className="btn top-settings" onClick={() => setShowSettings(true)}>Model settings</button>
+        </div>
+      </header>
       <div className="workspace">
-        <section className="files-panel"><div className="panel-heading"><span>EXPLORER</span><div className="tiny-actions"><button className="icon-btn" title="New file" onClick={() => createPath('file')}>＋</button><button className="icon-btn" title="New folder" onClick={() => createPath('folder')}>▱</button></div></div>
-          {!activeProject ? <div className="empty-state">Create a project to start building.</div> : sortedFiles.length ? sortedFiles.map((file) => <button key={file.path} className={'tree-item ' + (activeFile?.path === file.path ? 'active' : '')} style={{ paddingLeft: (file.path.split('/').length - 1) * 10 + 8 }} onClick={() => { if (file.kind === 'file') { setActiveFile(file); setCode(file.content || ''); } }}><span className="kind-icon">{file.kind === 'directory' ? '▱' : '·'}</span><span className="path-label">{file.path.split('/').slice(-1)[0]}</span></button>) : <div className="empty-state">No files yet. Ask the agent to scaffold your project or create a file with ＋.</div>}
+        <section className="files-panel">
+          <div className="panel-heading">
+            <div className="panel-title-wrap"><span>EXPLORER</span><small>{files.length} ITEMS</small></div>
+            <div className="tiny-actions">
+              <button className="icon-btn" title="Refresh workspace" onClick={() => refreshFiles().catch((error) => setNotice(error.message))}>↻</button>
+              <button className="icon-btn" title="New file" onClick={() => createPath('file')}>＋</button>
+              <button className="icon-btn" title="New folder" onClick={() => createPath('folder')}>▱</button>
+            </div>
+          </div>
+          <div className="file-search-wrap"><span>⌕</span><input className="file-search" value={fileSearch} onChange={(event) => setFileSearch(event.target.value)} placeholder="Find a file…" aria-label="Filter workspace files" /></div>
+          {!activeProject ? <div className="empty-state">Create a project to start building.</div> : sortedFiles.length ? sortedFiles.map((file) => <button key={file.path} className={'tree-item ' + (activeFile?.path === file.path ? 'active' : '') + (file.kind === 'directory' ? ' directory' : '')} style={{ paddingLeft: (file.path.split('/').length - 1) * 13 + 10 }} onClick={() => openFile(file)}><span className="kind-icon">{file.kind === 'directory' ? '▱' : file.path.toLowerCase().endsWith('.html') ? '◇' : '·'}</span><span className="path-label">{file.path.split('/').slice(-1)[0]}</span></button>) : <div className="empty-state">{files.length ? 'No files match this filter.' : 'No files yet. Ask the agent to create your project structure.'}</div>}
+          <div className="explorer-footer"><span className="sync-dot" />{syncLabel}</div>
         </section>
-        <section className="editor-panel"><div className="editor-head"><div className="file-tab">{activeFile?.path || 'No file open'}</div><div className="editor-actions">{activeFile?.path.toLowerCase().endsWith('.html') ? <><button className={'btn ' + (previewMode === 'code' ? 'primary' : 'ghost')} onClick={() => setPreviewMode('code')}>Code</button><button className={'btn ' + (previewMode === 'preview' ? 'primary' : 'ghost')} onClick={() => setPreviewMode('preview')}>Preview</button></> : null}{activeFile ? <><button className="btn ghost" onClick={deleteActiveFile}>Delete</button><button className="btn primary" onClick={saveFile}>Save</button></> : null}</div></div>{activeFile ? previewMode === 'preview' && activeFile.path.toLowerCase().endsWith('.html') ? <iframe className="preview-frame" title="Live HTML preview" srcDoc={code} sandbox="allow-scripts allow-forms allow-modals" referrerPolicy="no-referrer" /> : <textarea className="editor-area" spellCheck={false} value={code} onChange={(event) => setCode(event.target.value)} /> : <div className="empty-editor"><div><div style={{ fontSize: 24, marginBottom: 10 }}>⌘</div><strong>Project editor</strong><p>Select a file or ask NoxCode to create a project structure.</p></div></div>}</section>
+        <section className="editor-panel">
+          <div className="editor-head">
+            <div className="editor-breadcrumbs">
+              <span className="file-kind-mark">{activeFile?.path.toLowerCase().endsWith('.html') ? '◇' : '·'}</span>
+              <div className="file-tab">{activeFile?.path || 'No file open'}</div>
+              {isDirty ? <span className="dirty-indicator" title="Unsaved changes" /> : null}
+            </div>
+            <div className="editor-actions">
+              {activeFile?.path.toLowerCase().endsWith('.html') ? <div className="view-switch"><button className={previewMode === 'code' ? 'selected' : ''} onClick={() => setPreviewMode('code')}>Code</button><button className={previewMode === 'preview' ? 'selected' : ''} onClick={() => setPreviewMode('preview')}>Preview</button></div> : null}
+              {activeFile ? <><button className="btn ghost" onClick={deleteActiveFile}>Delete</button><button className="btn primary save-button" onClick={saveFile} disabled={!isDirty || saving}>{saving ? 'Saving…' : isDirty ? 'Save' : 'Saved'}</button></> : null}
+            </div>
+          </div>
+          {(remoteFile || remoteDeleted) ? <div className="conflict-banner">
+            <span>{remoteDeleted ? 'This file was deleted in another tab. Your local edits are still here.' : 'This file changed in another tab. Your local edits have been kept.'}</span>
+            <div>
+              {remoteFile ? <button className="conflict-action" onClick={() => { setActiveFile(remoteFile); setCode(remoteFile.content || ''); setRemoteFile(null); setRemoteDeleted(false); }}>Load remote</button> : null}
+              <button className="conflict-action muted-action" onClick={() => { setRemoteFile(null); setRemoteDeleted(false); }}>Keep mine</button>
+            </div>
+          </div> : null}
+          {activeFile ? previewMode === 'preview' && activeFile.path.toLowerCase().endsWith('.html') ? <iframe className="preview-frame" title="Live HTML preview" srcDoc={code} sandbox="allow-scripts allow-forms allow-modals" referrerPolicy="no-referrer" /> : <textarea className="editor-area" spellCheck={false} autoCapitalize="off" autoCorrect="off" value={code} onChange={(event) => setCode(event.target.value)} aria-label={'Code editor: ' + activeFile.path} /> : <div className="empty-editor"><div><div className="empty-editor-icon">⌘</div><strong>Ready when you are</strong><p>Select a file from the explorer, create a new one, or tell the agent what to build.</p></div></div>}
+          <div className="editor-statusbar"><span>{activeFile ? (isDirty ? '● Unsaved changes' : '✓ All changes saved') : 'No file selected'}</span><span>{lastSyncedAt ? 'Synced ' + lastSyncedAt.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : 'Waiting for sync'} · Ctrl/⌘ S to save</span></div>
+        </section>
         <section className="assistant-panel"><div className="assistant-head"><div><div className="assistant-title">NoxCode Agent</div><div className="muted" style={{ fontSize: 9, marginTop: 3 }}>Read · plan · create · edit · organize</div></div><select className="model-select" value={providerId} onChange={(event) => setProviderId(event.target.value)}><option value="">Choose model</option>{providers.map((provider) => <option key={provider.id} value={provider.id}>{provider.label} · {provider.model_id}</option>)}</select></div>
-          <div className="chat-log">{messages.length === 0 ? <div className="welcome"><strong>What are we building?</strong>Describe a feature, bug, or project. The agent can inspect the workspace and create or edit files directly.</div> : messages.map((item, index) => <div key={index} className={'message ' + item.role}>{item.content || (busy && item.role === 'assistant' ? 'Thinking…' : '')}{(item.tools || []).map((tool, toolIndex) => <div key={toolIndex} className="tool-chip" style={{ marginTop: 7 }}>{tool}</div>)}</div>)}</div>
-          <form className="chat-compose" onSubmit={sendMessage}><textarea className="prompt-input" value={prompt} onChange={(event) => setPrompt(event.target.value)} placeholder={providers.length ? 'Ask the agent to build, edit, or explain…' : 'Add an AI provider in Model settings first…'} disabled={!activeProject || !providers.length || busy} /><div className="compose-foot"><span>{notice || (busy ? 'Agent is working…' : activeProject ? 'Changes are saved to your workspace' : 'Create or select a project')}</span><button className="btn primary" type="submit" disabled={!prompt.trim() || !activeProject || !providerId || busy}>{busy ? 'Working…' : 'Send ↗'}</button></div></form>
+          <div className="chat-log" ref={chatLogRef}>{messages.length === 0 ? <div className="welcome"><div className="welcome-orbit"><span>✦</span></div><strong>What are we building?</strong><p>Describe an idea, feature, or bug. NoxCode can create and update files in this workspace.</p><div className="suggestion-chips"><button type="button" onClick={() => setPrompt('Build a polished responsive landing page for a modern SaaS product.')}>Create a landing page</button><button type="button" onClick={() => setPrompt('Inspect this workspace and fix any obvious bugs without removing existing features.')}>Fix project bugs</button></div></div> : messages.map((item, index) => <div key={index} className={'message ' + item.role}><div className="message-meta"><span>{item.role === 'user' ? 'YOU' : 'NOXCODE AGENT'}</span><span>{item.role === 'assistant' && busy && index === messages.length - 1 ? 'WORKING' : ''}</span></div><div className="message-content">{item.content || (busy && item.role === 'assistant' ? 'Thinking…' : '')}</div>{(item.tools || []).map((tool, toolIndex) => <div key={toolIndex} className="tool-chip">{tool}</div>)}</div>)}</div>
+          <form className="chat-compose" onSubmit={sendMessage}>
+            <textarea className="prompt-input" value={prompt} onChange={(event) => setPrompt(event.target.value)} placeholder={providers.length ? 'Ask NoxCode to build, edit, or debug…' : 'Connect a model in settings to get started…'} disabled={!activeProject || !providers.length || busy} />
+            <div className="compose-foot"><span className="compose-hint">{notice || (busy ? 'Agent is working…' : activeProject ? 'Enter a task · files sync live' : 'Create or select a project')}</span><button className="btn primary send-button" type="submit" disabled={!prompt.trim() || !activeProject || !providerId || busy}>{busy ? 'Working…' : 'Run task ↗'}</button></div>
+          </form>
         </section>
       </div>
     </section>
