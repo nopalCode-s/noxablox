@@ -89,8 +89,8 @@ async function readWorkspace(db: Awaited<ReturnType<typeof getUserDb>>, userId: 
 
 function runtimePackage(rows: WorkspaceRow[]) {
   const files = new Map(rows.map((row) => [row.path, row.content || '']));
-  const hasHtml = [...files.keys()].some((file) => /(^|\\/)index\\.html$/i.test(file));
-  const hasJavaScript = [...files.keys()].some((file) => /\\.(?:js|jsx|mjs|cjs|ts|tsx)$/i.test(file));
+  const hasHtml = [...files.keys()].some((file) => /(^|\/)index\.html$/i.test(file));
+  const hasJavaScript = [...files.keys()].some((file) => /\.(?:js|jsx|mjs|cjs|ts|tsx)$/i.test(file));
   const packagePath = 'package.json';
   let pkg: Record<string, any> = {};
   try {
@@ -108,6 +108,7 @@ function runtimePackage(rows: WorkspaceRow[]) {
     if (!pkg.dependencies.three) pkg.dependencies.three = 'latest';
 
     const usesNext = Boolean(pkg.dependencies.next || pkg.devDependencies?.next);
+    if (usesNext && !pkg.scripts.dev) pkg.scripts.dev = 'next dev --hostname 0.0.0.0 --port 3000';
     if (hasHtml && !usesNext && !pkg.scripts.dev) {
       pkg.devDependencies = pkg.devDependencies && typeof pkg.devDependencies === 'object' ? pkg.devDependencies : {};
       if (!pkg.devDependencies.vite) pkg.devDependencies.vite = 'latest';
@@ -205,8 +206,8 @@ export async function startProjectPreview(userId: string, projectId: string) {
   const requirements = workspace.rows.find((row) => row.path === 'requirements.txt')?.content || '';
   const paths = new Set(workspace.rows.map((row) => row.path));
   const usesNext = Boolean(pkg.dependencies?.next || pkg.devDependencies?.next);
-  const usesFastApi = /(^|\\s)(fastapi|uvicorn)([=<>~\\s]|$)/im.test(requirements);
-  const usesFlask = /(^|\\s)flask([=<>~\\s]|$)/im.test(requirements);
+  const usesFastApi = /(^|\s)(fastapi|uvicorn)([=<>~\s]|$)/im.test(requirements);
+  const usesFlask = /(^|\s)flask([=<>~\s]|$)/im.test(requirements);
   const hasPythonEntry = paths.has('main.py') || paths.has('app.py');
 
   let command = 'python3';
@@ -231,12 +232,16 @@ export async function startProjectPreview(userId: string, projectId: string) {
     command = 'npm';
     args = ['run', 'dev', '--', '--host', '0.0.0.0', '--port', '3000'];
     framework = 'Vite + Three.js';
-  } else if (hasPythonEntry && paths.has('requirements.txt')) {
+  } else if (paths.has('manage.py')) {
     command = 'python3';
-    args = paths.has('main.py')
-      ? ['main.py']
-      : ['app.py'];
-    framework = 'Python';
+    args = ['manage.py', 'runserver', '0.0.0.0:3000'];
+    framework = 'Django';
+  } else if (workspace.hasHtml) {
+    command = 'npm';
+    args = ['run', 'dev', '--', '--host', '0.0.0.0', '--port', '3000'];
+    framework = 'Vite + Three.js';
+  } else {
+    throw new Error('This project has no detected web entry point. Python and Node debugging are available from the agent, but a live preview needs a web server (for example FastAPI, Flask, Django, Next.js, or an HTML entry page).');
   }
 
   const previewUrl = sandbox.domain(3000);
@@ -297,15 +302,16 @@ export async function debugProject(userId: string, projectId: string) {
 
   if (pkg.scripts?.build) await run('Production build', 'npm', ['run', 'build'], 240000);
   if (workspace.rows.some((row) => row.path === 'tsconfig.json')) await run('TypeScript check', 'npx', ['tsc', '--noEmit'], 180000);
-  if (workspace.rows.some((row) => /\\.py$/i.test(row.path))) {
+  if (workspace.rows.some((row) => /\.py$/i.test(row.path))) {
     await run('Python syntax check', 'python3', ['-m', 'compileall', '-q', '.'], 60000);
   }
-  const hasTests = workspace.rows.some((row) => /(^|\\/)test[^/]*\\.py$|(^|\\/)tests\\//i.test(row.path));
+  const hasTests = workspace.rows.some((row) => /(^|\/)test[^/]*\.py$|(^|\/)tests\//i.test(row.path));
   if (hasTests && workspace.rows.some((row) => row.path === 'requirements.txt' && /pytest/i.test(row.content || ''))) {
     await run('Python tests', 'python3', ['-m', 'pytest', '-q'], 180000);
   }
   if (checks.length === 0) {
-    await run('Node syntax check', 'node', ['--check', 'index.js'], 30000);
+    const jsFiles = workspace.rows.filter((row) => /\.(?:js|mjs|cjs)$/i.test(row.path)).slice(0, 8);
+    for (const file of jsFiles) await run('Syntax: ' + file.path, 'node', ['--check', file.path], 30000);
   }
 
   const passed = checks.filter((check) => check.exitCode === 0).length;
