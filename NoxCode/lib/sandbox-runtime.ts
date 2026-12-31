@@ -92,6 +92,8 @@ function runtimePackage(rows: WorkspaceRow[]) {
   const htmlEntry = [...files.keys()].find((file) => /(^|\/)index\.html$/i.test(file));
   const htmlRoot = htmlEntry ? path.posix.dirname(htmlEntry) : '.';
   const hasJavaScript = [...files.keys()].some((file) => /\.(?:js|jsx|mjs|cjs|ts|tsx)$/i.test(file));
+  const sourceText = [...files.values()].join("\n");
+  const importsThree = /(?:from\s*|import\s*\(|require\s*\()\s*['"]three(?:\/[^'"]*)?['"]/m.test(sourceText);
   const packagePath = 'package.json';
   let pkg: Record<string, any> = {};
   try {
@@ -101,12 +103,13 @@ function runtimePackage(rows: WorkspaceRow[]) {
     throw new Error('package.json contains invalid JSON. Fix it before running the project.');
   }
 
-  if (Boolean(htmlEntry) || hasJavaScript || files.has(packagePath)) {
+  const needsNodeWorkspace = hasJavaScript || files.has(packagePath) || importsThree;
+  if (needsNodeWorkspace) {
     pkg.name = typeof pkg.name === 'string' && pkg.name ? pkg.name : 'noxcode-workspace';
     pkg.private = true;
     pkg.scripts = pkg.scripts && typeof pkg.scripts === 'object' ? pkg.scripts : {};
     pkg.dependencies = pkg.dependencies && typeof pkg.dependencies === 'object' ? pkg.dependencies : {};
-    if (!pkg.dependencies.three && !pkg.devDependencies?.three) pkg.dependencies.three = '0.188.0';
+    if (importsThree && !pkg.dependencies.three && !pkg.devDependencies?.three) pkg.dependencies.three = '0.188.0';
 
     const usesNext = Boolean(pkg.dependencies.next || pkg.devDependencies?.next);
     if (usesNext && !pkg.scripts.dev) pkg.scripts.dev = 'next dev --hostname 0.0.0.0 --port 3000';
@@ -131,7 +134,7 @@ async function syncWorkspace(sandbox: Sandbox, db: Awaited<ReturnType<typeof get
   const removed = await execute(
     sandbox,
     'find',
-    [WORKSPACE_ROOT, '-mindepth', '1', '-maxdepth', '1', '-exec', 'rm', '-rf', '--', '{}', '+'],
+    [WORKSPACE_ROOT, '-mindepth', '1', '-maxdepth', '1', '!', '-name', 'node_modules', '!', '-name', 'package-lock.json', '!', '-name', '.noxcode-node.sha', '!', '-name', '.noxcode-python.sha', '-exec', 'rm', '-rf', '--', '{}', '+'],
     '/vercel',
     20000,
   );
@@ -157,24 +160,37 @@ async function syncWorkspace(sandbox: Sandbox, db: Awaited<ReturnType<typeof get
   if (upload.length) await sandbox.writeFiles(upload);
 
   let npmInstall: { exitCode: number; stdout: string; stderr: string } | null = null;
-  if (prepared.files.has('package.json')) {
-    npmInstall = await execute(sandbox, 'npm', ['install', '--no-audit', '--no-fund'], WORKSPACE_ROOT, 240000);
-    if (npmInstall.exitCode !== 0) {
-      throw new Error('npm install failed in the isolated runtime.\n' + clip(npmInstall.stderr || npmInstall.stdout, 5000));
+  const packageManifest = prepared.files.get('package.json');
+  if (packageManifest) {
+    const manifestHash = createHash('sha256').update(packageManifest).digest('hex');
+    const marker = await execute(sandbox, 'cat', ['.noxcode-node.sha'], WORKSPACE_ROOT, 5000);
+    const modules = await execute(sandbox, 'test', ['-d', 'node_modules'], WORKSPACE_ROOT, 5000);
+    if (marker.stdout.trim() !== manifestHash || modules.exitCode !== 0) {
+      npmInstall = await execute(sandbox, 'npm', ['install', '--no-audit', '--no-fund'], WORKSPACE_ROOT, 30000);
+      if (npmInstall.exitCode !== 0) {
+        throw new Error('npm install failed or exceeded the 30-second runtime budget.\n' + clip(npmInstall.stderr || npmInstall.stdout, 5000));
+      }
+      await sandbox.writeFiles([{ path: path.posix.join(WORKSPACE_ROOT, '.noxcode-node.sha'), content: Buffer.from(manifestHash) }]);
     }
   }
 
   let pipInstall: { exitCode: number; stdout: string; stderr: string } | null = null;
-  if (prepared.files.has('requirements.txt')) {
-    pipInstall = await execute(
-      sandbox,
-      'python3',
-      ['-m', 'pip', 'install', '--break-system-packages', '--disable-pip-version-check', '-r', 'requirements.txt'],
-      WORKSPACE_ROOT,
-      240000,
-    );
-    if (pipInstall.exitCode !== 0) {
-      throw new Error('Python dependency installation failed.\n' + clip(pipInstall.stderr || pipInstall.stdout, 5000));
+  const requirements = prepared.files.get('requirements.txt');
+  if (requirements) {
+    const manifestHash = createHash('sha256').update(requirements).digest('hex');
+    const marker = await execute(sandbox, 'cat', ['.noxcode-python.sha'], WORKSPACE_ROOT, 5000);
+    if (marker.stdout.trim() !== manifestHash) {
+      pipInstall = await execute(
+        sandbox,
+        'python3',
+        ['-m', 'pip', 'install', '--break-system-packages', '--disable-pip-version-check', '-r', 'requirements.txt'],
+        WORKSPACE_ROOT,
+        30000,
+      );
+      if (pipInstall.exitCode !== 0) {
+        throw new Error('Python dependency installation failed or exceeded the 30-second runtime budget.\n' + clip(pipInstall.stderr || pipInstall.stdout, 5000));
+      }
+      await sandbox.writeFiles([{ path: path.posix.join(WORKSPACE_ROOT, '.noxcode-python.sha'), content: Buffer.from(manifestHash) }]);
     }
   }
 
@@ -211,15 +227,23 @@ export async function installProjectDependencies(userId: string, projectId: stri
   };
 }
 
+async function checkPreview(url: string) {
+  try {
+    const response = await fetch(url, { cache: 'no-store', signal: AbortSignal.timeout(1200) });
+    if (response.ok || (response.status >= 300 && response.status < 500)) return response.status;
+  } catch { /* The preview may not be running yet. */ }
+  return null;
+}
+
 async function waitForPreview(url: string) {
-  for (let attempt = 0; attempt < 12; attempt++) {
+  for (let attempt = 0; attempt < 10; attempt++) {
     try {
-      const response = await fetch(url, { cache: 'no-store', signal: AbortSignal.timeout(2500) });
+      const response = await fetch(url, { cache: 'no-store', signal: AbortSignal.timeout(1200) });
       if (response.ok || (response.status >= 300 && response.status < 500)) return response.status;
     } catch {
-      // A just-started dev server may need a few seconds to bind its exposed port.
+      // A newly launched server may need a short time to bind its exposed port.
     }
-    await new Promise((resolve) => setTimeout(resolve, 500));
+    await new Promise((resolve) => setTimeout(resolve, 350));
   }
   return null;
 }
@@ -274,7 +298,7 @@ export async function startProjectPreview(userId: string, projectId: string) {
   }
 
   const previewUrl = sandbox.domain(3000);
-  const current = await waitForPreview(previewUrl);
+  const current = await checkPreview(previewUrl);
   if (current === null) {
     const runtimeEnv = command === 'npm'
       ? {
@@ -322,7 +346,7 @@ export async function runProjectCommand(
   const db = await getUserDb();
   const sandbox = await getProjectSandbox(userId, projectId);
   await syncWorkspace(sandbox, db, userId, projectId);
-  const result = await execute(sandbox, command, args, workingDirectory, 120000);
+  const result = await execute(sandbox, command, args, workingDirectory, 25000);
   return { command, args, cwd: relativeCwd || '.', ...result };
 }
 
@@ -337,14 +361,14 @@ export async function debugProject(userId: string, projectId: string) {
     checks.push({ name, ...result });
   };
 
-  if (pkg.scripts?.build) await run('Production build', 'npm', ['run', 'build'], 240000);
-  if (workspace.rows.some((row) => row.path === 'tsconfig.json')) await run('TypeScript check', 'npx', ['tsc', '--noEmit'], 180000);
+  if (pkg.scripts?.build) await run('Production build', 'npm', ['run', 'build'], 18000);
+  if (workspace.rows.some((row) => row.path === 'tsconfig.json')) await run('TypeScript check', 'npx', ['tsc', '--noEmit'], 15000);
   if (workspace.rows.some((row) => /\.py$/i.test(row.path))) {
-    await run('Python syntax check', 'python3', ['-m', 'compileall', '-q', '.'], 60000);
+    await run('Python syntax check', 'python3', ['-m', 'compileall', '-q', '.'], 10000);
   }
   const hasTests = workspace.rows.some((row) => /(^|\/)test[^/]*\.py$|(^|\/)tests\//i.test(row.path));
   if (hasTests && workspace.rows.some((row) => row.path === 'requirements.txt' && /pytest/i.test(row.content || ''))) {
-    await run('Python tests', 'python3', ['-m', 'pytest', '-q'], 180000);
+    await run('Python tests', 'python3', ['-m', 'pytest', '-q'], 15000);
   }
   if (checks.length === 0) {
     const jsFiles = workspace.rows.filter((row) => /\.(?:js|mjs|cjs)$/i.test(row.path)).slice(0, 8);
