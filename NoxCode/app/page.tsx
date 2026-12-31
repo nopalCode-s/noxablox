@@ -365,51 +365,105 @@ export default function Home() {
       setNotice('Save or discard your unsaved editor changes before running an agent task.');
       return;
     }
+
     const currentPrompt = prompt.trim();
-    setPrompt(''); setNotice(''); setBusy(true);
+    setPrompt('');
+    setNotice('');
+    setBusy(true);
     setMessages((old) => [...old, { role: 'user', content: currentPrompt }, { role: 'assistant', content: '', tools: [] }]);
+
     try {
-      const response = await fetch('/api/agent', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ projectId: activeProject.id, providerId, conversationId, message: currentPrompt }) });
+      const response = await fetch('/api/agent', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          projectId: activeProject.id,
+          providerId,
+          conversationId,
+          message: currentPrompt,
+        }),
+        signal: AbortSignal.timeout(70000),
+      });
+
       if (!response.ok || !response.body) {
-        const data = await response.json();
-        throw new Error(data.error || 'Agent request failed.');
+        let message = 'Agent request failed.';
+        try {
+          const data = await response.json();
+          message = data.error || message;
+        } catch {
+          message = 'Agent request failed (HTTP ' + response.status + ').';
+        }
+        throw new Error(message);
       }
+
       const reader = response.body.getReader();
       const decoder = new TextDecoder();
       let buffer = '';
       let currentConversation = conversationId;
+      let receivedDone = false;
+      let streamError = '';
+
       function processBlock(block: string) {
         const lines = block.replace(/\r\n/g, '\n').split('\n');
         const eventName = lines.find((line) => line.startsWith('event:'))?.slice(6).trim();
         const dataLines = lines.filter((line) => line.startsWith('data:')).map((line) => line.slice(5).trim());
         if (!eventName || !dataLines.length) return;
+
         let payload: any;
-        try { payload = JSON.parse(dataLines.join('\n')); } catch { return; }
-        if (eventName === 'start') { currentConversation = payload.conversationId; setConversationId(currentConversation); }
+        try {
+          payload = JSON.parse(dataLines.join('\n'));
+        } catch {
+          return;
+        }
+
+        if (eventName === 'start') {
+          currentConversation = payload.conversationId || currentConversation;
+          if (currentConversation) setConversationId(currentConversation);
+        }
         if (eventName === 'status') setNotice(payload.message || 'Agent is working…');
-        if (eventName === 'delta') setMessages((old) => old.map((item, index) => index === old.length - 1 ? { ...item, content: item.content + payload.text } : item));
+        if (eventName === 'delta' && typeof payload.text === 'string') {
+          setMessages((old) => old.map((item, index) =>
+            index === old.length - 1 && item.role === 'assistant'
+              ? { ...item, content: item.content + payload.text }
+              : item
+          ));
+        }
         if (eventName === 'tool') {
           const result = payload.result || {};
           const count = Array.isArray(result.files) ? result.files.length : Number(result.count || 0);
-          const label = payload.name + (payload.status === 'done' ? ' · completed' + (count ? ' (' + count + ' files)' : '') : ' · running');
-          setMessages((old) => old.map((item, index) => index === old.length - 1 ? { ...item, tools: [...(item.tools || []), label] } : item));
+          const label = payload.name + (payload.status === 'done'
+            ? ' · completed' + (count ? ' (' + count + ' files)' : '')
+            : ' · running');
+          setMessages((old) => old.map((item, index) =>
+            index === old.length - 1 && item.role === 'assistant'
+              ? { ...item, tools: [...(item.tools || []), label] }
+              : item
+          ));
         }
         if (eventName === 'files') {
           const count = Array.isArray(payload.files) ? payload.files.length : 0;
           if (count) setNotice('Saved ' + count + ' file(s) to workspace…');
         }
         if (eventName === 'error') {
-          setNotice(payload.message || 'Agent error.');
-          setMessages((old) => old.map((item, index) => index === old.length - 1 && item.role === 'assistant' && !item.content ? { ...item, content: payload.message || 'Agent error.' } : item));
+          streamError = payload.message || 'Agent execution failed.';
+          setNotice(streamError);
         }
         if (eventName === 'notice') setNotice(payload.message || 'Agent notice.');
         if (eventName === 'done') {
-          setConversationId(payload.conversationId);
-          const finalMessage = String(payload.text || (payload.filesWritten ? 'Workspace updated.' : 'Task finished without changing files.'));
-          setMessages((old) => old.map((item, index) => index === old.length - 1 && item.role === 'assistant' ? { ...item, content: item.content || finalMessage } : item));
+          receivedDone = true;
+          setConversationId(payload.conversationId || currentConversation);
+          const finalMessage = String(payload.text || (payload.filesWritten
+            ? 'Workspace updated.'
+            : 'Task finished without changing files.'));
+          setMessages((old) => old.map((item, index) =>
+            index === old.length - 1 && item.role === 'assistant'
+              ? { ...item, content: item.content || finalMessage }
+              : item
+          ));
           if (payload.filesWritten) setNotice('Finished · ' + payload.filesWritten + ' file(s) changed.');
         }
       }
+
       while (true) {
         const chunk = await reader.read();
         if (chunk.done) break;
@@ -420,18 +474,42 @@ export default function Home() {
       }
       buffer += decoder.decode();
       if (buffer.trim()) processBlock(buffer);
-      const refreshed = await refreshFiles(true);
-      const htmlEntry = (refreshed || []).find((item: FileItem) => item.kind === 'file' && item.path.toLowerCase() === 'index.html') || (refreshed || []).find((item: FileItem) => item.kind === 'file' && item.path.toLowerCase().endsWith('/index.html'));
-      const primaryEntry = htmlEntry || (refreshed || []).find((item: FileItem) => item.kind === 'file' && /^(app\/page\.(tsx|jsx)|src\/app\.(tsx|jsx)|src\/index\.(tsx|jsx)|index\.html)$/i.test(item.path));
-      if (primaryEntry) {
-        setActiveFile(primaryEntry);
-        setCode(primaryEntry.content || '');
-        
+
+      let refreshError = '';
+      try {
+        const refreshed = await refreshFiles(true);
+        const htmlEntry = (refreshed || []).find((item: FileItem) =>
+          item.kind === 'file' && item.path.toLowerCase() === 'index.html'
+        ) || (refreshed || []).find((item: FileItem) =>
+          item.kind === 'file' && item.path.toLowerCase().endsWith('/index.html')
+        );
+        const primaryEntry = htmlEntry || (refreshed || []).find((item: FileItem) =>
+          item.kind === 'file' && /^(app\/page\.(tsx|jsx)|src\/app\.(tsx|jsx)|src\/index\.(tsx|jsx)|index\.html)$/i.test(item.path)
+        );
+        if (primaryEntry) {
+          setActiveFile(primaryEntry);
+          setCode(primaryEntry.content || '');
+        }
+      } catch (error) {
+        refreshError = error instanceof Error ? error.message : 'Workspace refresh failed.';
       }
+
+      if (streamError) throw new Error(streamError);
+      if (!receivedDone) {
+        throw new Error('The AI connection ended before the task completed. Any files already saved were kept; send a follow-up to continue.');
+      }
+      if (refreshError) throw new Error(refreshError);
     } catch (error) {
-      setNotice(error instanceof Error ? error.message : 'Agent error.');
-      setMessages((old) => old.map((item, index) => index === old.length - 1 && !item.content ? { ...item, content: 'I could not finish this request. Check the error above.' } : item));
-    } finally { setBusy(false); }
+      const message = error instanceof Error ? error.message : 'Agent error.';
+      setNotice(message);
+      setMessages((old) => old.map((item, index) => {
+        if (index !== old.length - 1 || item.role !== 'assistant') return item;
+        const suffix = item.content ? '\n\n' + message : message;
+        return { ...item, content: item.content + suffix };
+      }));
+    } finally {
+      setBusy(false);
+    }
   }
 
   if (!supabase) return <main className="setup-page"><div className="setup-card"><div className="brand"><div className="brand-mark">N</div><span>NoxCode</span></div><h1>Connect Supabase</h1><p>Set NEXT_PUBLIC_SUPABASE_URL and NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY in Vercel. Provider API keys are encrypted server-side.</p><p className="muted">Required: NEXT_PUBLIC_SUPABASE_URL, NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY, APP_ENCRYPTION_KEY.</p></div></main>;
