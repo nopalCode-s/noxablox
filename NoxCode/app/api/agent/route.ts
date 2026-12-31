@@ -491,7 +491,10 @@ export async function POST(request: NextRequest) {
             if (bundle?.length) {
               try {
                 const saved = await runTool('write_files', { files: bundle }, db, user.id, projectId);
-                const savedFiles = Array.isArray(saved.files) ? saved.files as Array<{ path: string; bytes?: number }> : [];
+                const savedPayload = saved as { files?: unknown };
+                const savedFiles = Array.isArray(savedPayload.files)
+                  ? savedPayload.files as Array<{ path: string; bytes?: number }>
+                  : [];
                 filesWritten += savedFiles.length;
                 send('tool', { name: 'write_files', status: 'done', result: saved });
                 send('files', { files: savedFiles });
