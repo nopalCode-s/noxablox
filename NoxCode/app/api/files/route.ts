@@ -51,15 +51,57 @@ export async function POST(request: NextRequest) {
     if (body.action === 'move_path') {
       const from = normalizeWorkspacePath(body.from);
       const to = normalizeWorkspacePath(body.to);
-      if (from === to || to.startsWith(from + '/')) throw new Error('A path cannot be moved inside itself.');
-      const { data: source, error: sourceError } = await db.from('project_files').select('kind,content').eq('project_id', projectId).eq('user_id', user.id).eq('path', from).maybeSingle();
-      if (sourceError) throw sourceError;
-      if (!source) return NextResponse.json({ error: 'Source path not found.' }, { status: 404 });
-      const { error: writeError } = await db.from('project_files').insert({ user_id: user.id, project_id: projectId, path: to, kind: source.kind, content: source.content });
+      if (from === to || to.startsWith(from + '/')) {
+        return NextResponse.json({ error: 'A path cannot be moved inside itself.' }, { status: 400 });
+      }
+
+      const { data: workspaceRows, error: rowsError } = await db
+        .from('project_files')
+        .select('id,path,kind,content')
+        .eq('project_id', projectId)
+        .eq('user_id', user.id);
+      if (rowsError) throw rowsError;
+
+      const allRows = workspaceRows || [];
+      const matches = allRows.filter((entry) => entry.path === from || entry.path.startsWith(from + '/'));
+      if (!matches.length) return NextResponse.json({ error: 'Source path not found.' }, { status: 404 });
+
+      const sourcePaths = new Set(matches.map((entry) => entry.path));
+      const destinations = matches.map((entry) => ({
+        ...entry,
+        nextPath: to + entry.path.slice(from.length),
+      }));
+      const destinationCollision = destinations.find((entry) =>
+        !sourcePaths.has(entry.nextPath) && allRows.some((row) => row.path === entry.nextPath),
+      );
+      if (destinationCollision) {
+        return NextResponse.json({ error: 'Destination already exists: ' + destinationCollision.nextPath }, { status: 409 });
+      }
+
+      const now = new Date().toISOString();
+      const movedRows = destinations.map((entry) => ({
+        user_id: user.id,
+        project_id: projectId,
+        path: entry.nextPath,
+        kind: entry.kind,
+        content: entry.content,
+        updated_at: now,
+      }));
+      const { error: writeError } = await db.from('project_files').upsert(movedRows, { onConflict: 'project_id,path' });
       if (writeError) throw writeError;
-      const { error: deleteError } = await db.from('project_files').delete().eq('project_id', projectId).eq('user_id', user.id).eq('path', from);
-      if (deleteError) throw deleteError;
-      return NextResponse.json({ ok: true });
+
+      const sourceIds = matches.map((entry) => entry.id);
+      const { error: deleteError } = await db
+        .from('project_files')
+        .delete()
+        .eq('project_id', projectId)
+        .eq('user_id', user.id)
+        .in('id', sourceIds);
+      if (deleteError) {
+        // Keep the destination intact so the caller can recover instead of losing source data.
+        throw new Error('Files were copied to the destination, but the old paths could not be removed: ' + deleteError.message);
+      }
+      return NextResponse.json({ ok: true, from, to, moved: matches.length });
     }
 
     return NextResponse.json({ error: 'Unknown file action.' }, { status: 400 });
