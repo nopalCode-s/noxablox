@@ -106,13 +106,13 @@ function runtimePackage(rows: WorkspaceRow[]) {
     pkg.private = true;
     pkg.scripts = pkg.scripts && typeof pkg.scripts === 'object' ? pkg.scripts : {};
     pkg.dependencies = pkg.dependencies && typeof pkg.dependencies === 'object' ? pkg.dependencies : {};
-    if (!pkg.dependencies.three) pkg.dependencies.three = 'latest';
+    if (!pkg.dependencies.three && !pkg.devDependencies?.three) pkg.dependencies.three = '0.188.0';
 
     const usesNext = Boolean(pkg.dependencies.next || pkg.devDependencies?.next);
     if (usesNext && !pkg.scripts.dev) pkg.scripts.dev = 'next dev --hostname 0.0.0.0 --port 3000';
     if (Boolean(htmlEntry) && !usesNext && !pkg.scripts.dev) {
       pkg.devDependencies = pkg.devDependencies && typeof pkg.devDependencies === 'object' ? pkg.devDependencies : {};
-      if (!pkg.devDependencies.vite) pkg.devDependencies.vite = 'latest';
+      if (!pkg.devDependencies.vite) pkg.devDependencies.vite = '8.4.6';
       pkg.scripts.dev = htmlRoot === '.' ? 'vite --host 0.0.0.0 --port 3000' : 'vite ' + JSON.stringify(htmlRoot) + ' --host 0.0.0.0 --port 3000';
       pkg.scripts.build = pkg.scripts.build || (htmlRoot === '.' ? 'vite build' : 'vite build ' + JSON.stringify(htmlRoot));
     }
@@ -207,6 +207,7 @@ export async function startProjectPreview(userId: string, projectId: string) {
   const requirements = workspace.rows.find((row) => row.path === 'requirements.txt')?.content || '';
   const paths = new Set(workspace.rows.map((row) => row.path));
   const usesNext = Boolean(pkg.dependencies?.next || pkg.devDependencies?.next);
+  const usesVite = Boolean(pkg.dependencies?.vite || pkg.devDependencies?.vite);
   const usesFastApi = /(^|\s)(fastapi|uvicorn)([=<>~\s]|$)/im.test(requirements);
   const usesFlask = /(^|\s)flask([=<>~\s]|$)/im.test(requirements);
   const hasPythonEntry = paths.has('main.py') || paths.has('app.py');
@@ -219,8 +220,10 @@ export async function startProjectPreview(userId: string, projectId: string) {
     command = 'npm';
     args = usesNext
       ? ['run', 'dev', '--', '--hostname', '0.0.0.0', '--port', '3000']
-      : ['run', 'dev', '--', '--host', '0.0.0.0', '--port', '3000'];
-    framework = usesNext ? 'Next.js' : 'Node.js / Vite';
+      : usesVite
+        ? ['run', 'dev', '--', '--host', '0.0.0.0', '--port', '3000']
+        : ['run', 'dev'];
+    framework = usesNext ? 'Next.js' : usesVite ? 'Vite' : 'Node.js application';
   } else if (pkg.scripts?.start) {
     command = 'npm';
     args = ['start'];
@@ -241,10 +244,6 @@ export async function startProjectPreview(userId: string, projectId: string) {
     command = 'python3';
     args = ['manage.py', 'runserver', '0.0.0.0:3000'];
     framework = 'Django';
-  } else if (workspace.hasHtml) {
-    command = 'npm';
-    args = ['run', 'dev', '--', '--host', '0.0.0.0', '--port', '3000'];
-    framework = 'Vite + Three.js';
   } else {
     throw new Error('This project has no detected web entry point. Python and Node debugging are available from the agent, but a live preview needs a web server (for example FastAPI, Flask, Django, Next.js, or an HTML entry page).');
   }
