@@ -38,13 +38,17 @@ export async function POST(request: NextRequest) {
     const db = await getUserDb();
     const { data: project, error } = await db.from('projects').insert({ user_id: user.id, name }).select('id,name').single();
     if (error) throw error;
-    await db.from('project_files').insert({
+    const { error: readmeError } = await db.from('project_files').insert({
       user_id: user.id,
       project_id: project.id,
       path: 'README.md',
       kind: 'file',
       content: '# ' + name + '\n\nYour AI coding workspace is ready. Ask the agent to create the project structure.',
     });
+    if (readmeError) {
+      await db.from('projects').delete().eq('id', project.id).eq('user_id', user.id);
+      throw readmeError;
+    }
     return NextResponse.json({ project });
   } catch (error) {
     return NextResponse.json({ error: error instanceof Error ? error.message : 'Could not create project.' }, { status: 500 });
