@@ -30,7 +30,7 @@ async function getProjectSandbox(userId: string, projectId: string) {
     }),
     image: 'vercel/sandbox/universal:latest',
     region: 'sin1',
-    resources: { vcpus: 2 },
+    resources: { vcpus: 1 },
     ports: [3000],
     timeout: 15 * 60 * 1000,
     persistent: true,
@@ -42,7 +42,7 @@ async function getProjectSandbox(userId: string, projectId: string) {
 }
 
 function clip(value: string, max = 9000) {
-  return value.length > max ? value.slice(0, max) + '\\n… output truncated …' : value;
+  return value.length > max ? value.slice(0, max) + '\n… output truncated …' : value;
 }
 
 async function execute(
@@ -89,7 +89,8 @@ async function readWorkspace(db: Awaited<ReturnType<typeof getUserDb>>, userId: 
 
 function runtimePackage(rows: WorkspaceRow[]) {
   const files = new Map(rows.map((row) => [row.path, row.content || '']));
-  const hasHtml = [...files.keys()].some((file) => /(^|\/)index\.html$/i.test(file));
+  const htmlEntry = [...files.keys()].find((file) => /(^|\/)index\.html$/i.test(file));
+  const htmlRoot = htmlEntry ? path.posix.dirname(htmlEntry) : '.';
   const hasJavaScript = [...files.keys()].some((file) => /\.(?:js|jsx|mjs|cjs|ts|tsx)$/i.test(file));
   const packagePath = 'package.json';
   let pkg: Record<string, any> = {};
@@ -112,12 +113,12 @@ function runtimePackage(rows: WorkspaceRow[]) {
     if (hasHtml && !usesNext && !pkg.scripts.dev) {
       pkg.devDependencies = pkg.devDependencies && typeof pkg.devDependencies === 'object' ? pkg.devDependencies : {};
       if (!pkg.devDependencies.vite) pkg.devDependencies.vite = 'latest';
-      pkg.scripts.dev = 'vite --host 0.0.0.0 --port 3000';
-      pkg.scripts.build = pkg.scripts.build || 'vite build';
+      pkg.scripts.dev = htmlRoot === '.' ? 'vite --host 0.0.0.0 --port 3000' : 'vite ' + JSON.stringify(htmlRoot) + ' --host 0.0.0.0 --port 3000';
+      pkg.scripts.build = pkg.scripts.build || (htmlRoot === '.' ? 'vite build' : 'vite build ' + JSON.stringify(htmlRoot));
     }
     files.set(packagePath, JSON.stringify(pkg, null, 2));
   }
-  return { files, hasHtml, hasJavaScript, packageJson: pkg };
+  return { files, hasHtml: Boolean(htmlEntry), htmlRoot, hasJavaScript, packageJson: pkg };
 }
 
 async function syncWorkspace(sandbox: Sandbox, db: Awaited<ReturnType<typeof getUserDb>>, userId: string, projectId: string) {
@@ -159,7 +160,7 @@ async function syncWorkspace(sandbox: Sandbox, db: Awaited<ReturnType<typeof get
   if (prepared.files.has('package.json')) {
     npmInstall = await execute(sandbox, 'npm', ['install', '--no-audit', '--no-fund'], WORKSPACE_ROOT, 240000);
     if (npmInstall.exitCode !== 0) {
-      throw new Error('npm install failed in the isolated runtime.\\n' + clip(npmInstall.stderr || npmInstall.stdout, 5000));
+      throw new Error('npm install failed in the isolated runtime.\n' + clip(npmInstall.stderr || npmInstall.stdout, 5000));
     }
   }
 
@@ -172,7 +173,7 @@ async function syncWorkspace(sandbox: Sandbox, db: Awaited<ReturnType<typeof get
       240000,
     );
     if (pipInstall.exitCode !== 0) {
-      throw new Error('Python dependency installation failed.\\n' + clip(pipInstall.stderr || pipInstall.stdout, 5000));
+      throw new Error('Python dependency installation failed.\n' + clip(pipInstall.stderr || pipInstall.stdout, 5000));
     }
   }
 
