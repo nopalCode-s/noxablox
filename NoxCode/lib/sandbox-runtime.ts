@@ -191,7 +191,7 @@ async function syncWorkspace(sandbox: Sandbox, db: Awaited<ReturnType<typeof get
 export async function installProjectDependencies(userId: string, projectId: string) {
   const db = await getUserDb();
   const rows = await readWorkspace(db, userId, projectId);
-  const hasInstallableFiles = rows.some((row) => row.path === 'package.json' || row.path === 'requirements.txt' || /\\.(?:html|js|jsx|mjs|cjs|ts|tsx|py)$/i.test(row.path));
+  const hasInstallableFiles = rows.some((row) => row.path === 'package.json' || row.path === 'requirements.txt' || /\.(?:html|js|jsx|mjs|cjs|ts|tsx|py)$/i.test(row.path));
   if (!hasInstallableFiles) {
     return { ok: true, installed: [], message: 'No dependency manifest or runnable source files were found.' };
   }
