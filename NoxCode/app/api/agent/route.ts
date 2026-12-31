@@ -384,7 +384,7 @@ export async function POST(request: NextRequest) {
           send('status', { message: 'Model did not return a file bundle; retrying with the write_files tool…' });
           try {
             const writeFilesTool = toolSpecs.find((item) => item.function.name === 'write_files');
-            const fallbackResponse = await fetch(provider.base_url.replace(/\\/+$/, '') + '/chat/completions', {
+            const fallbackResponse = await fetch(provider.base_url.replace(/\/+$/, '') + '/chat/completions', {
               method: 'POST',
               headers: { Authorization: 'Bearer ' + apiKey, 'Content-Type': 'application/json' },
               body: JSON.stringify({
