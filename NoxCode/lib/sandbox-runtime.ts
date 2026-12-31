@@ -168,7 +168,7 @@ async function syncWorkspace(sandbox: Sandbox, db: Awaited<ReturnType<typeof get
     if (marker.stdout.trim() !== manifestHash || modules.exitCode !== 0) {
       npmInstall = await execute(sandbox, 'npm', ['install', '--no-audit', '--no-fund'], WORKSPACE_ROOT, 18000);
       if (npmInstall.exitCode !== 0) {
-        throw new Error('npm install failed or exceeded the 30-second runtime budget.\n' + clip(npmInstall.stderr || npmInstall.stdout, 5000));
+        throw new Error('npm install failed or exceeded the 18-second runtime budget.\n' + clip(npmInstall.stderr || npmInstall.stdout, 5000));
       }
       await sandbox.writeFiles([{ path: path.posix.join(WORKSPACE_ROOT, '.noxcode-node.sha'), content: Buffer.from(manifestHash) }]);
     }
@@ -188,11 +188,25 @@ async function syncWorkspace(sandbox: Sandbox, db: Awaited<ReturnType<typeof get
         18000,
       );
       if (pipInstall.exitCode !== 0) {
-        throw new Error('Python dependency installation failed or exceeded the 30-second runtime budget.\n' + clip(pipInstall.stderr || pipInstall.stdout, 5000));
+        throw new Error('Python dependency installation failed or exceeded the 18-second runtime budget.\n' + clip(pipInstall.stderr || pipInstall.stdout, 5000));
       }
       await sandbox.writeFiles([{ path: path.posix.join(WORKSPACE_ROOT, '.noxcode-python.sha'), content: Buffer.from(manifestHash) }]);
     }
   }
+
+  const nodeManifest = prepared.files.get('package.json');
+  const pythonManifest = prepared.files.get('requirements.txt');
+  const nodeMarker = nodeManifest
+    ? await execute(sandbox, 'cat', ['.noxcode-node.sha'], WORKSPACE_ROOT, 3000)
+    : null;
+  const pythonMarker = pythonManifest
+    ? await execute(sandbox, 'cat', ['.noxcode-python.sha'], WORKSPACE_ROOT, 3000)
+    : null;
+  const nodeModules = nodeManifest
+    ? await execute(sandbox, 'test', ['-d', 'node_modules'], WORKSPACE_ROOT, 3000)
+    : null;
+  const nodeReady = Boolean(nodeManifest && nodeMarker?.stdout.trim() === createHash('sha256').update(nodeManifest).digest('hex') && nodeModules?.exitCode === 0);
+  const pythonReady = Boolean(pythonManifest && pythonMarker?.stdout.trim() === createHash('sha256').update(pythonManifest).digest('hex'));
 
   return {
     rows,
@@ -201,6 +215,10 @@ async function syncWorkspace(sandbox: Sandbox, db: Awaited<ReturnType<typeof get
     hasJavaScript: prepared.hasJavaScript,
     npmInstalled: Boolean(npmInstall),
     pythonInstalled: Boolean(pipInstall),
+    dependencies: {
+      node: nodeManifest ? (nodeReady ? 'ready' : 'pending') : 'not-needed',
+      python: pythonManifest ? (pythonReady ? 'ready' : 'pending') : 'not-needed',
+    },
   };
 }
 
@@ -325,7 +343,12 @@ export async function startProjectPreview(userId: string, projectId: string) {
     httpStatus: status,
     sandboxName: sandbox.name,
     note: 'This preview URL is public to anyone who has the link. Do not place secrets in previewed code.',
-    runtime: { node: '24', python: '3.14', three: 'npm package' },
+    runtime: {
+      node: '24',
+      python: '3.14',
+      ...(pkg.dependencies?.three || pkg.devDependencies?.three ? { three: pkg.dependencies?.three || pkg.devDependencies?.three } : {}),
+      dependencies: workspace.dependencies,
+    },
   };
 }
 
@@ -376,5 +399,11 @@ export async function debugProject(userId: string, projectId: string) {
   }
 
   const passed = checks.filter((check) => check.exitCode === 0).length;
-  return { checks, passed, failed: checks.length - passed, success: checks.length > 0 && passed === checks.length };
+  return {
+    checks,
+    dependencies: workspace.dependencies,
+    passed,
+    failed: checks.length - passed,
+    success: checks.length > 0 && passed === checks.length && Object.values(workspace.dependencies).every((value) => value === 'ready' || value === 'not-needed'),
+  };
 }
