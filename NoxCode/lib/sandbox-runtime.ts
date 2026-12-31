@@ -248,10 +248,14 @@ export async function startProjectPreview(userId: string, projectId: string) {
   const previewUrl = sandbox.domain(3000);
   const current = await waitForPreview(previewUrl);
   if (current === null) {
+    const runtimeEnv = command === 'npm' && !usesNext
+      ? { __VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS: new URL(previewUrl).hostname }
+      : undefined;
     await sandbox.runCommand({
       cmd: command,
       args,
       cwd: WORKSPACE_ROOT,
+      ...(runtimeEnv ? { env: runtimeEnv } : {}),
       detached: true,
       timeoutMs: 15 * 60 * 1000,
     });
