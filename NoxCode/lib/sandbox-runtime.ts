@@ -1,0 +1,313 @@
+import { createHash } from 'node:crypto';
+import path from 'node:path';
+import { Sandbox } from '@vercel/sandbox';
+import { getVercelOidcToken } from '@vercel/oidc';
+import { normalizeWorkspacePath } from '@/lib/paths';
+import { getUserDb } from '@/lib/supabase/admin';
+
+const TEAM_ID = process.env.VERCEL_TEAM_ID || 'team_rmp4w506AE9RPxhOaT8E4wm3';
+const VERCEL_PROJECT_ID = process.env.VERCEL_PROJECT_ID || 'prj_baIXe3ktmsy6qKC9oMeAZeJN5ojx';
+const WORKSPACE_ROOT = '/vercel/sandbox/workspace';
+const COMMAND_ALLOWLIST = new Set([
+  'npm', 'npx', 'node', 'python', 'python3', 'pip', 'pip3', 'pytest', 'uv',
+  'git', 'ls', 'find', 'grep', 'cat', 'sed', 'head', 'tail', 'pwd', 'which', 'tsc', 'vite',
+]);
+
+type WorkspaceRow = { path: string; kind: string; content: string | null };
+
+function sandboxName(userId: string, projectId: string) {
+  const digest = createHash('sha256').update(userId + ':' + projectId).digest('hex').slice(0, 28);
+  return 'noxcode-' + digest;
+}
+
+async function getProjectSandbox(userId: string, projectId: string) {
+  return Sandbox.getOrCreate({
+    name: sandboxName(userId, projectId),
+    teamId: TEAM_ID,
+    projectId: VERCEL_PROJECT_ID,
+    getAuthHeaders: async () => ({
+      Authorization: 'Bearer ' + await getVercelOidcToken(),
+    }),
+    image: 'vercel/sandbox/universal:latest',
+    region: 'sin1',
+    resources: { vcpus: 2 },
+    ports: [3000],
+    timeout: 15 * 60 * 1000,
+    persistent: true,
+    snapshotExpiration: 7 * 24 * 60 * 60 * 1000,
+    keepLastSnapshots: { count: 1 },
+    networkPolicy: 'allow-all',
+    tags: { app: 'noxcode', workspace: createHash('sha1').update(projectId).digest('hex').slice(0, 12) },
+  });
+}
+
+function clip(value: string, max = 9000) {
+  return value.length > max ? value.slice(0, max) + '\\n… output truncated …' : value;
+}
+
+async function execute(
+  sandbox: Sandbox,
+  command: string,
+  args: string[],
+  cwd = WORKSPACE_ROOT,
+  timeoutMs = 120000,
+) {
+  const result = await sandbox.runCommand({
+    cmd: command,
+    args,
+    cwd,
+    timeoutMs,
+  });
+  const [stdout, stderr] = await Promise.all([result.stdout(), result.stderr()]);
+  return {
+    exitCode: result.exitCode,
+    stdout: clip(stdout),
+    stderr: clip(stderr),
+  };
+}
+
+async function readWorkspace(db: Awaited<ReturnType<typeof getUserDb>>, userId: string, projectId: string) {
+  const { data, error } = await db.from('project_files')
+    .select('path,kind,content')
+    .eq('project_id', projectId)
+    .eq('user_id', userId)
+    .order('path')
+    .limit(500);
+  if (error) throw error;
+
+  const rows = (data || []) as WorkspaceRow[];
+  const files = rows.filter((row) => row.kind === 'file');
+  let bytes = 0;
+  for (const file of files) {
+    const size = Buffer.byteLength(file.content || '', 'utf8');
+    bytes += size;
+    if (size > 262144) throw new Error('File too large for runtime: ' + file.path);
+    if (bytes > 2_000_000) throw new Error('Workspace runtime upload is limited to 2 MB per project sync.');
+  }
+  return files;
+}
+
+function runtimePackage(rows: WorkspaceRow[]) {
+  const files = new Map(rows.map((row) => [row.path, row.content || '']));
+  const hasHtml = [...files.keys()].some((file) => /(^|\\/)index\\.html$/i.test(file));
+  const hasJavaScript = [...files.keys()].some((file) => /\\.(?:js|jsx|mjs|cjs|ts|tsx)$/i.test(file));
+  const packagePath = 'package.json';
+  let pkg: Record<string, any> = {};
+  try {
+    const raw = files.get(packagePath);
+    if (raw) pkg = JSON.parse(raw);
+  } catch {
+    throw new Error('package.json contains invalid JSON. Fix it before running the project.');
+  }
+
+  if (hasHtml || hasJavaScript || files.has(packagePath)) {
+    pkg.name = typeof pkg.name === 'string' && pkg.name ? pkg.name : 'noxcode-workspace';
+    pkg.private = true;
+    pkg.scripts = pkg.scripts && typeof pkg.scripts === 'object' ? pkg.scripts : {};
+    pkg.dependencies = pkg.dependencies && typeof pkg.dependencies === 'object' ? pkg.dependencies : {};
+    if (!pkg.dependencies.three) pkg.dependencies.three = 'latest';
+
+    const usesNext = Boolean(pkg.dependencies.next || pkg.devDependencies?.next);
+    if (hasHtml && !usesNext && !pkg.scripts.dev) {
+      pkg.devDependencies = pkg.devDependencies && typeof pkg.devDependencies === 'object' ? pkg.devDependencies : {};
+      if (!pkg.devDependencies.vite) pkg.devDependencies.vite = 'latest';
+      pkg.scripts.dev = 'vite --host 0.0.0.0 --port 3000';
+      pkg.scripts.build = pkg.scripts.build || 'vite build';
+    }
+    files.set(packagePath, JSON.stringify(pkg, null, 2));
+  }
+  return { files, hasHtml, hasJavaScript, packageJson: pkg };
+}
+
+async function syncWorkspace(sandbox: Sandbox, db: Awaited<ReturnType<typeof getUserDb>>, userId: string, projectId: string) {
+  const rows = await readWorkspace(db, userId, projectId);
+  const prepared = runtimePackage(rows);
+
+  const created = await execute(sandbox, 'mkdir', ['-p', WORKSPACE_ROOT], '/vercel', 10000);
+  if (created.exitCode !== 0) throw new Error('Could not prepare runtime workspace: ' + created.stderr);
+
+  const removed = await execute(
+    sandbox,
+    'find',
+    [WORKSPACE_ROOT, '-mindepth', '1', '-maxdepth', '1', '-exec', 'rm', '-rf', '--', '{}', '+'],
+    '/vercel',
+    20000,
+  );
+  if (removed.exitCode !== 0) throw new Error('Could not clear previous runtime files: ' + removed.stderr);
+
+  const directories = new Set<string>([WORKSPACE_ROOT]);
+  const upload: Array<{ path: string; content: Buffer }> = [];
+  for (const [relative, content] of prepared.files.entries()) {
+    const normalized = normalizeWorkspacePath(relative);
+    const absolute = path.posix.join(WORKSPACE_ROOT, normalized);
+    let parent = path.posix.dirname(absolute);
+    while (parent.startsWith(WORKSPACE_ROOT) && parent !== WORKSPACE_ROOT) {
+      directories.add(parent);
+      parent = path.posix.dirname(parent);
+    }
+    upload.push({ path: absolute, content: Buffer.from(content, 'utf8') });
+  }
+
+  if (directories.size) {
+    const mkdir = await execute(sandbox, 'mkdir', ['-p', ...Array.from(directories)], '/vercel', 15000);
+    if (mkdir.exitCode !== 0) throw new Error('Could not create project folders: ' + mkdir.stderr);
+  }
+  if (upload.length) await sandbox.writeFiles(upload);
+
+  let npmInstall: { exitCode: number; stdout: string; stderr: string } | null = null;
+  if (prepared.files.has('package.json')) {
+    npmInstall = await execute(sandbox, 'npm', ['install', '--no-audit', '--no-fund'], WORKSPACE_ROOT, 240000);
+    if (npmInstall.exitCode !== 0) {
+      throw new Error('npm install failed in the isolated runtime.\\n' + clip(npmInstall.stderr || npmInstall.stdout, 5000));
+    }
+  }
+
+  if (prepared.files.has('requirements.txt')) {
+    const pipInstall = await execute(
+      sandbox,
+      'python3',
+      ['-m', 'pip', 'install', '--break-system-packages', '--disable-pip-version-check', '-r', 'requirements.txt'],
+      WORKSPACE_ROOT,
+      240000,
+    );
+    if (pipInstall.exitCode !== 0) {
+      throw new Error('Python dependency installation failed.\\n' + clip(pipInstall.stderr || pipInstall.stdout, 5000));
+    }
+  }
+
+  return {
+    rows,
+    packageJson: prepared.packageJson,
+    hasHtml: prepared.hasHtml,
+    hasJavaScript: prepared.hasJavaScript,
+    npmInstalled: Boolean(npmInstall),
+  };
+}
+
+async function waitForPreview(url: string) {
+  for (let attempt = 0; attempt < 12; attempt++) {
+    try {
+      const response = await fetch(url, { cache: 'no-store', signal: AbortSignal.timeout(2500) });
+      if (response.ok || (response.status >= 300 && response.status < 500)) return response.status;
+    } catch {
+      // A just-started dev server may need a few seconds to bind its exposed port.
+    }
+    await new Promise((resolve) => setTimeout(resolve, 500));
+  }
+  return null;
+}
+
+export async function startProjectPreview(userId: string, projectId: string) {
+  const db = await getUserDb();
+  const sandbox = await getProjectSandbox(userId, projectId);
+  const workspace = await syncWorkspace(sandbox, db, userId, projectId);
+  const pkg = workspace.packageJson;
+  const requirements = workspace.rows.find((row) => row.path === 'requirements.txt')?.content || '';
+  const paths = new Set(workspace.rows.map((row) => row.path));
+  const usesNext = Boolean(pkg.dependencies?.next || pkg.devDependencies?.next);
+  const usesFastApi = /(^|\\s)(fastapi|uvicorn)([=<>~\\s]|$)/im.test(requirements);
+  const usesFlask = /(^|\\s)flask([=<>~\\s]|$)/im.test(requirements);
+  const hasPythonEntry = paths.has('main.py') || paths.has('app.py');
+
+  let command = 'python3';
+  let args = ['-m', 'http.server', '3000', '--bind', '0.0.0.0'];
+  let framework = 'Python static server';
+
+  if (pkg.scripts?.dev) {
+    command = 'npm';
+    args = usesNext
+      ? ['run', 'dev', '--', '--hostname', '0.0.0.0', '--port', '3000']
+      : ['run', 'dev', '--', '--host', '0.0.0.0', '--port', '3000'];
+    framework = usesNext ? 'Next.js' : 'Node.js / Vite';
+  } else if (usesFastApi && hasPythonEntry) {
+    command = 'python3';
+    args = ['-m', 'uvicorn', paths.has('main.py') ? 'main:app' : 'app:app', '--host', '0.0.0.0', '--port', '3000'];
+    framework = 'FastAPI';
+  } else if (usesFlask && hasPythonEntry) {
+    command = 'python3';
+    args = ['-m', 'flask', '--app', paths.has('app.py') ? 'app:app' : 'main:app', 'run', '--host', '0.0.0.0', '--port', '3000'];
+    framework = 'Flask';
+  } else if (workspace.hasHtml) {
+    command = 'npm';
+    args = ['run', 'dev', '--', '--host', '0.0.0.0', '--port', '3000'];
+    framework = 'Vite + Three.js';
+  } else if (hasPythonEntry && paths.has('requirements.txt')) {
+    command = 'python3';
+    args = paths.has('main.py')
+      ? ['main.py']
+      : ['app.py'];
+    framework = 'Python';
+  }
+
+  const previewUrl = sandbox.domain(3000);
+  const current = await waitForPreview(previewUrl);
+  if (current === null) {
+    await sandbox.runCommand({
+      cmd: command,
+      args,
+      cwd: WORKSPACE_ROOT,
+      detached: true,
+      timeoutMs: 15 * 60 * 1000,
+    });
+  }
+
+  const status = await waitForPreview(previewUrl);
+  if (status === null) throw new Error('Preview server did not become ready on port 3000. Run Debug Project to inspect the startup error.');
+  return {
+    url: previewUrl,
+    framework,
+    httpStatus: status,
+    sandboxName: sandbox.name,
+    note: 'This preview URL is public to anyone who has the link. Do not place secrets in previewed code.',
+    runtime: { node: '24', python: '3.14', three: 'npm package' },
+  };
+}
+
+export async function runProjectCommand(
+  userId: string,
+  projectId: string,
+  command: string,
+  args: string[],
+  cwd = '.',
+) {
+  if (!COMMAND_ALLOWLIST.has(command)) throw new Error('Command is not allowed in the NoxCode runtime.');
+  if (!Array.isArray(args) || args.length > 30 || args.some((arg) => typeof arg !== 'string' || arg.length > 4000)) {
+    throw new Error('Invalid command arguments.');
+  }
+  const relativeCwd = cwd === '.' ? '' : normalizeWorkspacePath(cwd);
+  const workingDirectory = relativeCwd ? path.posix.join(WORKSPACE_ROOT, relativeCwd) : WORKSPACE_ROOT;
+
+  const db = await getUserDb();
+  const sandbox = await getProjectSandbox(userId, projectId);
+  await syncWorkspace(sandbox, db, userId, projectId);
+  const result = await execute(sandbox, command, args, workingDirectory, 120000);
+  return { command, args, cwd: relativeCwd || '.', ...result };
+}
+
+export async function debugProject(userId: string, projectId: string) {
+  const db = await getUserDb();
+  const sandbox = await getProjectSandbox(userId, projectId);
+  const workspace = await syncWorkspace(sandbox, db, userId, projectId);
+  const checks: Array<{ name: string; exitCode: number; stdout: string; stderr: string }> = [];
+  const pkg = workspace.packageJson;
+  const run = async (name: string, command: string, args: string[], timeout = 180000) => {
+    const result = await execute(sandbox, command, args, WORKSPACE_ROOT, timeout);
+    checks.push({ name, ...result });
+  };
+
+  if (pkg.scripts?.build) await run('Production build', 'npm', ['run', 'build'], 240000);
+  if (workspace.rows.some((row) => row.path === 'tsconfig.json')) await run('TypeScript check', 'npx', ['tsc', '--noEmit'], 180000);
+  if (workspace.rows.some((row) => /\\.py$/i.test(row.path))) {
+    await run('Python syntax check', 'python3', ['-m', 'compileall', '-q', '.'], 60000);
+  }
+  const hasTests = workspace.rows.some((row) => /(^|\\/)test[^/]*\\.py$|(^|\\/)tests\\//i.test(row.path));
+  if (hasTests && workspace.rows.some((row) => row.path === 'requirements.txt' && /pytest/i.test(row.content || ''))) {
+    await run('Python tests', 'python3', ['-m', 'pytest', '-q'], 180000);
+  }
+  if (checks.length === 0) {
+    await run('Node syntax check', 'node', ['--check', 'index.js'], 30000);
+  }
+
+  const passed = checks.filter((check) => check.exitCode === 0).length;
+  return { checks, passed, failed: checks.length - passed, success: checks.length > 0 && passed === checks.length };
+}
