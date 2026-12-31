@@ -18,8 +18,8 @@ const toolSpecs = [
   { type: 'function', function: { name: 'create_folder', description: 'Create a folder in the project workspace.', parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'], additionalProperties: false } } },
   { type: 'function', function: { name: 'delete_path', description: 'Delete a file or folder and its descendants from the project. Use only when the user requested deletion or the task clearly requires removing generated files.', parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'], additionalProperties: false } } },
   { type: 'function', function: { name: 'move_path', description: 'Move or rename a file or folder while preserving its descendants.', parameters: { type: 'object', properties: { from: { type: 'string' }, to: { type: 'string' } }, required: ['from', 'to'], additionalProperties: false } } },
-  { type: 'function', function: { name: 'run_command', description: 'Run a safe, direct command in the isolated project runtime for scripts, tests, and inspecting runtime errors. For adding missing npm or Python libraries, use install_dependencies so the dependency is saved in the project manifest and persists across runtime syncs. Do not use shell commands or secrets.', parameters: { type: 'object', properties: { command: { type: 'string', enum: ['npm','npx','node','python','python3','pip','pip3','pytest','uv','git','ls','find','grep','cat','sed','head','tail','pwd','which','tsc','vite'] }, args: { type: 'array', items: { type: 'string' }, maxItems: 30 }, cwd: { type: 'string', description: 'Optional project-relative folder.' } }, required: ['command','args'], additionalProperties: false } } },
-  { type: 'function', function: { name: 'install_dependencies', description: 'Install missing third-party libraries and persist them in the project manifest. Use runtime=node for npm packages and runtime=python for PyPI packages. Use this whenever imports or build errors show a missing module; the isolated sandbox downloads and installs the selected packages automatically.', parameters: { type: 'object', properties: { runtime: { type: 'string', enum: ['node','python'] }, packages: { type: 'array', minItems: 1, maxItems: 20, items: { type: 'string' } }, development: { type: 'boolean' } }, required: ['runtime','packages'], additionalProperties: false } } },
+  { type: 'function', function: { name: 'run_command', description: 'Run a safe, direct command in the isolated project runtime for scripts, tests, and inspecting runtime errors. For missing npm or Python libraries, use install_dependencies to save them in the project manifest; Preview and Debug download them automatically before execution. Do not use shell commands or secrets.', parameters: { type: 'object', properties: { command: { type: 'string', enum: ['npm','npx','node','python','python3','pip','pip3','pytest','uv','git','ls','find','grep','cat','sed','head','tail','pwd','which','tsc','vite'] }, args: { type: 'array', items: { type: 'string' }, maxItems: 30 }, cwd: { type: 'string', description: 'Optional project-relative folder.' } }, required: ['command','args'], additionalProperties: false } } },
+  { type: 'function', function: { name: 'install_dependencies', description: 'Add missing third-party libraries to the project manifest. Use runtime=node for npm packages and runtime=python for PyPI packages. Preview and Debug download manifest dependencies automatically; never claim installation completed until the runtime confirms it.', parameters: { type: 'object', properties: { runtime: { type: 'string', enum: ['node','python'] }, packages: { type: 'array', minItems: 1, maxItems: 20, items: { type: 'string' } }, development: { type: 'boolean' } }, required: ['runtime','packages'], additionalProperties: false } } },
   { type: 'function', function: { name: 'debug_project', description: 'Run project diagnostics in the isolated runtime: production build, TypeScript check, and Python syntax/tests when applicable. Inspect every returned error and fix it.', parameters: { type: 'object', properties: {}, additionalProperties: false } } },
   { type: 'function', function: { name: 'start_preview', description: 'Install project dependencies as needed, start the project dev server in the isolated runtime, and return its live preview URL.', parameters: { type: 'object', properties: {}, additionalProperties: false } } },
 ];
@@ -373,7 +373,7 @@ export async function POST(request: NextRequest) {
 
     const apiKey = decryptSecret(provider.api_key_encrypted);
     const baseMessages: Array<Record<string, unknown>> = [
-      { role: 'system', content: 'You are NoxCode, an autonomous software engineering agent that MUST make real changes in the workspace. Do not merely explain a plan. For any request to build, create, implement, scaffold, or fix an app, use write_files (preferred for multiple files) or write_file and provide complete source code. You have an isolated Vercel Sandbox runtime with Node.js, npm, Python, pip, Git, and a project workspace. Use install_dependencies whenever a required npm/PyPI module is missing; it saves the package to package.json or requirements.txt and downloads it into the isolated runtime. New code files and dependency manifests are also synced and dependency-installed automatically after writes. Use run_command for scripts and inspection, debug_project for build/type/syntax/test checks, and start_preview to launch the dev server. These commands execute inside an isolated microVM, not on the main application server. Never claim a command, build, test, or preview succeeded without reading its actual tool result. Do not pass API keys, database credentials, or secrets to the sandbox. When the user asks for an unspecified web app, create complete source files; static HTML projects can use Vite and Three.js. For an e-commerce store, implement a polished responsive catalog, search, category filters, working add-to-cart, quantity controls, remove-from-cart, totals, localStorage cart persistence, and validated demo checkout. Do not claim payment is processed. No empty files, TODO placeholders, fake buttons, or dead UI. Inspect existing files when relevant, implement the complete result, run appropriate diagnostics, fix reported issues, then describe exactly what was changed and tested. Never delete files unless asked. Project: ' + project.name + '.' },
+      { role: 'system', content: 'You are NoxCode, an autonomous software engineering agent that MUST make real changes in the workspace. Do not merely explain a plan. For any request to build, create, implement, scaffold, or fix an app, use write_files (preferred for multiple files) or write_file and provide complete source code. You have an isolated Vercel Sandbox runtime with Node.js, npm, Python, pip, Git, and a project workspace. Use install_dependencies whenever a required npm/PyPI module is missing; it saves the package to package.json or requirements.txt. Preview and Debug download saved dependencies automatically. Do not claim installation completed until the runtime confirms it. New code files and dependency manifests are saved immediately. Dependency installation is deferred until Preview or Debug so file writes do not stall the chat request. Use run_command for scripts and inspection, debug_project for build/type/syntax/test checks, and start_preview to launch the dev server. These commands execute inside an isolated microVM, not on the main application server. Never claim a command, build, test, or preview succeeded without reading its actual tool result. Do not pass API keys, database credentials, or secrets to the sandbox. When the user asks for an unspecified web app, create complete source files; static HTML projects can use Vite and Three.js. For an e-commerce store, implement a polished responsive catalog, search, category filters, working add-to-cart, quantity controls, remove-from-cart, totals, localStorage cart persistence, and validated demo checkout. Do not claim payment is processed. No empty files, TODO placeholders, fake buttons, or dead UI. Inspect existing files when relevant, implement the complete result, run appropriate diagnostics, fix reported issues, then describe exactly what was changed and tested. Never delete files unless asked. Project: ' + project.name + '.' },
       ...((history || []).filter((item) => item.role === 'user' || item.role === 'assistant').map((item) => ({ role: item.role, content: item.content }))),
       { role: 'user', content: prompt },
     ];
@@ -385,7 +385,7 @@ export async function POST(request: NextRequest) {
       let finalText = '';
       let totalToolCalls = 0;
       let filesWritten = 0;
-      const executionDeadline = Date.now() + 51000;
+      const executionDeadline = Date.now() + 45000;
 
       for (let step = 0; step < 8; step++) {
         const remainingMs = executionDeadline - Date.now();
@@ -393,15 +393,44 @@ export async function POST(request: NextRequest) {
           send('notice', { message: 'Time budget reached. Saved changes are kept; run the next task to continue debugging.' });
           break;
         }
-        const response = await fetch(provider.base_url.replace(/\/+$/, '') + '/chat/completions', {
+        let response = await fetch(provider.base_url.replace(/\/+$/, '') + '/chat/completions', {
           method: 'POST',
           headers: { Authorization: 'Bearer ' + apiKey, 'Content-Type': 'application/json' },
           body: JSON.stringify({ model: provider.model_id, messages, tools: toolSpecs, tool_choice: 'auto', temperature: 0.15, max_tokens: 5000, stream: true }),
           signal: AbortSignal.timeout(Math.min(26000, Math.max(3000, remainingMs - 1500))),
         });
         if (!response.ok) {
-          const detail = (await response.text()).slice(0, 700);
-          throw new Error('Model provider error (' + response.status + '): ' + detail);
+          const detail = (await response.text()).slice(0, 900);
+          const unsupportedTools = response.status === 400 || response.status === 422
+            ? /tool|function.call|unsupported|not support|not available/i.test(detail)
+            : false;
+          if (!unsupportedTools) {
+            throw new Error('Model provider error (' + response.status + '): ' + detail);
+          }
+          const remainingForFallback = executionDeadline - Date.now();
+          if (remainingForFallback < 7000) {
+            throw new Error('This model rejected tool calling and there is not enough time left for a safe text-only retry. Choose a model with tool-calling support or retry the task.');
+          }
+          send('status', { message: 'Model ini tidak menerima tool calling. Beralih ke format file teks…' });
+          response = await fetch(provider.base_url.replace(/\/+$/, '') + '/chat/completions', {
+            method: 'POST',
+            headers: { Authorization: 'Bearer ' + apiKey, 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              model: provider.model_id,
+              messages: [
+                { role: 'system', content: 'You are NoxCode. Create the requested complete source files. Output each file as a heading exactly like ## FILE: index.html followed by a fenced code block containing the entire file. Use a relative workspace path. Do not use JSON, tools, or extra commentary. Do not omit files or use placeholders.' },
+                { role: 'user', content: prompt },
+              ],
+              temperature: 0.15,
+              max_tokens: 5000,
+              stream: true,
+            }),
+            signal: AbortSignal.timeout(Math.min(20000, remainingForFallback - 1500)),
+          });
+          if (!response.ok) {
+            const fallbackDetail = (await response.text()).slice(0, 700);
+            throw new Error('Tool calling is unsupported and text fallback also failed (' + response.status + '): ' + fallbackDetail);
+          }
         }
         if (!response.body) throw new Error('The model provider returned an empty stream.');
 
