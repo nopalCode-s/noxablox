@@ -110,7 +110,7 @@ function runtimePackage(rows: WorkspaceRow[]) {
 
     const usesNext = Boolean(pkg.dependencies.next || pkg.devDependencies?.next);
     if (usesNext && !pkg.scripts.dev) pkg.scripts.dev = 'next dev --hostname 0.0.0.0 --port 3000';
-    if (hasHtml && !usesNext && !pkg.scripts.dev) {
+    if (Boolean(htmlEntry) && !usesNext && !pkg.scripts.dev) {
       pkg.devDependencies = pkg.devDependencies && typeof pkg.devDependencies === 'object' ? pkg.devDependencies : {};
       if (!pkg.devDependencies.vite) pkg.devDependencies.vite = 'latest';
       pkg.scripts.dev = htmlRoot === '.' ? 'vite --host 0.0.0.0 --port 3000' : 'vite ' + JSON.stringify(htmlRoot) + ' --host 0.0.0.0 --port 3000';
