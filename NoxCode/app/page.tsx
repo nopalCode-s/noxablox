@@ -488,8 +488,31 @@ export default function Home() {
             </div>
             <div className="editor-actions">
               <button className="btn preview-launch" onClick={openPreview} disabled={!activeProject || !activeFile || isDirty} title={isDirty ? 'Save changes before previewing' : 'Open a live preview in a new tab'}>Preview ↗</button>
-              {activeFile ? <textarea className="editor-area" spellCheck={false} autoCapitalize="off" autoCorrect="off" value={code} onChange={(event) => setCode(event.target.value)} aria-label={'Code editor: ' + activeFile.path} /> : <div className="empty-editor"><div><div className="empty-editor-icon">⌘</div><strong>Ready when you are</strong><p>Select a file from the explorer, create a new one, or tell the agent what to build.</p></div></div>}
-          <div className="editor-statusbar"><span>{activeFile ? (isDirty ? '● Unsaved changes' : '✓ All changes saved') : 'No file selected'}</span><span>{lastSyncedAt ? 'Synced ' + lastSyncedAt.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : 'Waiting for sync'} · Ctrl/⌘ S to save</span></div>
+              {activeFile ? <><button className="btn ghost" onClick={deleteActiveFile}>Delete</button><button className="btn primary save-button" onClick={saveFile} disabled={!isDirty || saving}>{saving ? 'Saving…' : isDirty ? 'Save' : 'Saved'}</button></> : null}
+            </div>
+          </div>
+          {(remoteFile || remoteDeleted) ? <div className="conflict-banner">
+            <span>{remoteDeleted ? 'This file was deleted in another tab. Your local edits are still here.' : 'This file changed in another tab. Your local edits have been kept.'}</span>
+            <div>
+              {remoteFile ? <button className="conflict-action" onClick={() => { setActiveFile(remoteFile); setCode(remoteFile.content || ''); setRemoteFile(null); setRemoteDeleted(false); }}>Load remote</button> : null}
+              <button className="conflict-action muted-action" onClick={() => { setRemoteFile(null); setRemoteDeleted(false); }}>Keep mine</button>
+            </div>
+          </div> : null}
+          {activeFile ? (
+            <textarea className="editor-area" spellCheck={false} autoCapitalize="off" autoCorrect="off" value={code} onChange={(event) => setCode(event.target.value)} aria-label={'Code editor: ' + activeFile.path} />
+          ) : (
+            <div className="empty-editor">
+              <div>
+                <div className="empty-editor-icon">⌘</div>
+                <strong>Ready when you are</strong>
+                <p>Select a file from the explorer, create a new one, or tell the agent what to build.</p>
+              </div>
+            </div>
+          )}
+          <div className="editor-statusbar">
+            <span>{activeFile ? (isDirty ? '● Unsaved changes' : '✓ All changes saved') : 'No file selected'}</span>
+            <span>{lastSyncedAt ? 'Synced ' + lastSyncedAt.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : 'Waiting for sync'} · Ctrl/⌘ S to save</span>
+          </div>
         </section>
         <section className="assistant-panel"><div className="assistant-head"><div><div className="assistant-title">NoxCode Agent</div><div className="muted" style={{ fontSize: 9, marginTop: 3 }}>Plan · build · run · debug · verify</div></div><select className="model-select" value={providerId} onChange={(event) => setProviderId(event.target.value)}><option value="">Choose model</option>{providers.map((provider) => <option key={provider.id} value={provider.id}>{provider.label} · {provider.model_id}</option>)}</select></div>
           <div className="chat-log" ref={chatLogRef}>{messages.length === 0 ? <div className="welcome"><div className="welcome-orbit"><span>✦</span></div><strong>What are we building?</strong><p>Describe an idea, feature, or bug. NoxCode can create and update files in this workspace.</p><div className="suggestion-chips"><button type="button" onClick={() => setPrompt('Build a polished responsive landing page for a modern SaaS product.')}>Create a landing page</button><button type="button" onClick={() => setPrompt('Run the project build, type checks, and Python syntax/tests in the isolated runtime. Fix the errors you find, then rerun the checks and report the actual results.')}>Run project checks</button></div></div> : messages.map((item, index) => <div key={index} className={'message ' + item.role}><div className="message-meta"><span>{item.role === 'user' ? 'YOU' : 'NOXCODE AGENT'}</span><span>{item.role === 'assistant' && busy && index === messages.length - 1 ? 'WORKING' : ''}</span></div><div className="message-content">{item.content || (busy && item.role === 'assistant' ? 'Thinking…' : '')}</div>{(item.tools || []).map((tool, toolIndex) => <div key={toolIndex} className="tool-chip">{tool}</div>)}</div>)}</div>
