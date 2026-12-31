@@ -3,7 +3,7 @@ import { requireUser } from '@/lib/auth';
 import { getUserDb } from '@/lib/supabase/admin';
 import { decryptSecret } from '@/lib/crypto';
 import { assertTextSize, normalizeWorkspacePath } from '@/lib/paths';
-import { debugProject, installProjectDependencies, runProjectCommand, startProjectPreview } from '@/lib/sandbox-runtime';
+import { debugProject, runProjectCommand, startProjectPreview } from '@/lib/sandbox-runtime';
 
 export const runtime = 'nodejs';
 export const maxDuration = 300;
@@ -53,12 +53,11 @@ async function runTool(name: string, args: Record<string, unknown>, db: Awaited<
     const { error } = await db.from('project_files').upsert({ user_id: userId, project_id: projectId, path, kind: 'file', content, updated_at: new Date().toISOString() }, { onConflict: 'project_id,path' });
     if (error) throw error;
     const needsRuntimeSync = /(^|\/)(package\.json|requirements\.txt)$/i.test(path) || /\.(?:html|js|jsx|mjs|cjs|ts|tsx|py)$/i.test(path);
-    let dependencies = null;
-    if (needsRuntimeSync) {
-      try { dependencies = await installProjectDependencies(userId, projectId); }
-      catch (installError) { dependencies = { ok: false, error: installError instanceof Error ? installError.message : 'Dependency installation failed.' }; }
-    }
-    return { ok: true, files: [{ path, bytes: new TextEncoder().encode(content).byteLength }], ...(dependencies ? { dependencies } : {}) };
+    return {
+      ok: true,
+      files: [{ path, bytes: new TextEncoder().encode(content).byteLength }],
+      ...(needsRuntimeSync ? { dependencies: { installDeferred: true, message: 'Source saved. Missing packages are downloaded automatically when Preview or Debug starts.' } } : {}),
+    };
   }
 
   if (name === 'write_files') {
@@ -94,14 +93,11 @@ async function runTool(name: string, args: Record<string, unknown>, db: Awaited<
     const { error } = await db.from('project_files').upsert(rows, { onConflict: 'project_id,path' });
     if (error) throw error;
     const needsRuntimeSync = files.some((file) => /(^|\/)(package\.json|requirements\.txt)$/i.test(file.path) || /\.(?:html|js|jsx|mjs|cjs|ts|tsx|py)$/i.test(file.path));
-    let dependencies = null;
-    if (needsRuntimeSync) {
-      try { dependencies = await installProjectDependencies(userId, projectId); }
-      catch (installError) { dependencies = { ok: false, error: installError instanceof Error ? installError.message : 'Dependency installation failed.' }; }
-    }
-    return { ok: true, files: files.map((file) => ({
-      path: file.path, bytes: new TextEncoder().encode(file.content).byteLength,
-    })), ...(dependencies ? { dependencies } : {}) };
+    return {
+      ok: true,
+      files: files.map((file) => ({ path: file.path, bytes: new TextEncoder().encode(file.content).byteLength })),
+      ...(needsRuntimeSync ? { dependencies: { installDeferred: true, message: 'Source saved. Missing packages are downloaded automatically when Preview or Debug starts.' } } : {}),
+    };
   }
 
   if (name === 'create_folder') {
@@ -166,7 +162,14 @@ async function runTool(name: string, args: Record<string, unknown>, db: Awaited<
       const { error } = await db.from('project_files').upsert({ user_id: userId, project_id: projectId, path: 'requirements.txt', kind: 'file', content, updated_at: new Date().toISOString() }, { onConflict: 'project_id,path' });
       if (error) throw error;
     }
-    return installProjectDependencies(userId, projectId);
+    return {
+      ok: true,
+      savedToManifest: true,
+      installDeferred: true,
+      runtime,
+      packages,
+      message: 'Dependency manifest updated. Packages will be downloaded automatically on the next Preview or Debug run.',
+    };
   }
 
   if (name === 'run_command') {
@@ -212,25 +215,63 @@ function looksLikeBuildRequest(prompt: string) {
 }
 
 function parseFileBundle(raw: string): Array<{ path: string; content: string }> | null {
-  const candidates = [raw.trim()];
-  const fenced = raw.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const candidates = [trimmed];
+  const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
   if (fenced?.[1]) candidates.push(fenced[1].trim());
-  const first = raw.indexOf('{');
-  const last = raw.lastIndexOf('}');
-  if (first >= 0 && last > first) candidates.push(raw.slice(first, last + 1));
+  const first = trimmed.indexOf('{');
+  const last = trimmed.lastIndexOf('}');
+  if (first >= 0 && last > first) candidates.push(trimmed.slice(first, last + 1));
+
   for (const candidate of candidates) {
     try {
-      const parsed = JSON.parse(candidate);
-      if (!Array.isArray(parsed?.files)) continue;
-      const files = parsed.files
+      const parsed = JSON.parse(candidate.replace(/^\uFEFF/, ''));
+      const rawFiles = Array.isArray(parsed) ? parsed : parsed?.files;
+      if (!Array.isArray(rawFiles)) continue;
+      const files = rawFiles
         .filter((item: any) => item && typeof item.path === 'string' && typeof item.content === 'string')
-        .map((item: any) => ({ path: item.path, content: item.content }));
+        .map((item: any) => ({ path: item.path.trim(), content: item.content }))
+        .filter((item: any) => item.path && item.content.trim());
       if (files.length) return files.slice(0, 24);
     } catch {
-      // Try the next possible JSON envelope.
+      // Try the next response envelope.
     }
   }
   return null;
+}
+
+function parseTextFileBundle(raw: string): Array<{ path: string; content: string }> | null {
+  const files: Array<{ path: string; content: string }> = [];
+  const marker = /^\s*(?:#{1,4}\s*)?(?:FILE|PATH)\s*:\s*(.+?)\s*$/gim;
+  const matches = Array.from(raw.matchAll(marker));
+  for (let index = 0; index < matches.length; index++) {
+    const match = matches[index];
+    const start = (match.index || 0) + match[0].length;
+    const end = index + 1 < matches.length ? (matches[index + 1].index || raw.length) : raw.length;
+    const section = raw.slice(start, end);
+    const code = section.match(/```[^\n]*\n([\s\S]*?)```/);
+    const content = (code?.[1] ?? section).trim();
+    const filePath = match[1].trim().replace(/^`|`$/g, '');
+    if (filePath && content) files.push({ path: filePath, content });
+  }
+  if (files.length) return files.slice(0, 24);
+
+  const xml = /<file\s+path=["']([^"']+)["']\s*>([\s\S]*?)<\/file>/gi;
+  let item: RegExpExecArray | null;
+  while ((item = xml.exec(raw))) {
+    const content = item[2].trim().replace(/^```[^\n]*\n/, '').replace(/\n```$/, '');
+    if (item[1].trim() && content) files.push({ path: item[1].trim(), content });
+  }
+  return files.length ? files.slice(0, 24) : null;
+}
+
+function extractResponseText(value: unknown): string {
+  if (typeof value === 'string') return value;
+  if (Array.isArray(value)) {
+    return value.map((part: any) => typeof part?.text === 'string' ? part.text : '').join('');
+  }
+  return '';
 }
 
 function parseWriteFilesToolBundle(data: any): Array<{ path: string; content: string }> | null {
@@ -252,16 +293,44 @@ function parseWriteFilesToolBundle(data: any): Array<{ path: string; content: st
 
 function sseResponse(run: (send: (event: string, payload: unknown) => void) => Promise<void>) {
   const encoder = new TextEncoder();
+  let keepalive: ReturnType<typeof setInterval> | undefined;
+  let closed = false;
   const stream = new ReadableStream<Uint8Array>({
     start(controller) {
-      const send = (event: string, payload: unknown) => controller.enqueue(encoder.encode('event: ' + event + '\ndata: ' + JSON.stringify(payload) + '\n\n'));
-      run(send).then(() => controller.close()).catch((error) => {
+      const send = (event: string, payload: unknown) => {
+        if (closed) return;
+        try {
+          controller.enqueue(encoder.encode('event: ' + event + '\\ndata: ' + JSON.stringify(payload) + '\\n\\n'));
+        } catch {
+          closed = true;
+        }
+      };
+      keepalive = setInterval(() => send('heartbeat', { at: Date.now() }), 10000);
+      void run(send).then(() => {
+        if (!closed) controller.close();
+        closed = true;
+      }).catch((error) => {
         send('error', { message: error instanceof Error ? error.message : 'Agent execution failed.' });
-        controller.close();
+        if (!closed) controller.close();
+        closed = true;
+      }).finally(() => {
+        if (keepalive) clearInterval(keepalive);
       });
     },
+    cancel() {
+      closed = true;
+      if (keepalive) clearInterval(keepalive);
+    },
   });
-  return new Response(stream, { headers: { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-cache, no-transform', Connection: 'keep-alive', 'X-Accel-Buffering': 'no' } });
+  return new Response(stream, {
+    headers: {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-cache, no-transform',
+      Connection: 'keep-alive',
+      'X-Accel-Buffering': 'no',
+      'X-Content-Type-Options': 'nosniff',
+    },
+  });
 }
 
 export async function POST(request: NextRequest) {
@@ -312,161 +381,23 @@ export async function POST(request: NextRequest) {
     return sseResponse(async (send) => {
       send('start', { conversationId, model: provider.model_id, provider: provider.label });
 
-      // Build requests use one structured generation call instead of a slow multi-turn
-      // tool loop. This prevents free models that only narrate/list files from timing out.
-      if (looksLikeBuildRequest(prompt)) {
-        send('status', { message: 'Generating complete project files…' });
-        const { data: existingFiles, error: filesError } = await db.from('project_files')
-          .select('path,kind,content')
-          .eq('project_id', projectId)
-          .eq('user_id', user.id)
-          .order('path')
-          .limit(16);
-        if (filesError) throw filesError;
-
-        let contextBudget = 42000;
-        const projectContext = (existingFiles || []).map((file) => {
-          const raw = String(file.content || '');
-          const content = raw.slice(0, Math.min(raw.length, contextBudget, 7000));
-          contextBudget -= content.length;
-          return { path: file.path, kind: file.kind, content };
-        }).filter((file) => file.kind === 'directory' || file.content.length > 0);
-
-        const generationPrompt = [
-          'Build or modify the requested software project now. Return ONLY a valid JSON object with this exact shape:',
-          '{"files":[{"path":"index.html","content":"complete source code"}],"summary":"short description"}',
-          'Each file must contain real, complete, functional source code. Never return empty files, TODO placeholders, or fake buttons.',
-          'Whenever source imports third-party npm or Python libraries, include the correct package.json dependencies or requirements.txt entries. Do not assume external modules are already installed.',
-          'When the user requests a web app but does not choose a framework, create a complete standalone index.html with inline CSS and JavaScript; do not require npm packages or a build step.',
-          'For e-commerce, implement a polished responsive storefront with product cards, search, category filters, product details, add/remove cart, quantity controls, subtotal and total, persistent cart via localStorage, validated demo checkout, and order confirmation. Every visible control must work.',
-          'If there is existing project code, preserve its design and functionality while modifying the relevant files. Only include files that should be created or replaced.',
-          'Use relative local paths. Limit output to 12 files. No markdown fences and no commentary outside JSON.',
-          '',
-          'Project name: ' + project.name,
-          'Existing workspace files (content is truncated where needed):',
-          JSON.stringify(projectContext),
-          '',
-          'User request:',
-          prompt,
-        ].join('\n');
-
-        const generationResponse = await fetch(provider.base_url.replace(/\/+$/, '') + '/chat/completions', {
-          method: 'POST',
-          headers: { Authorization: 'Bearer ' + apiKey, 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            model: provider.model_id,
-            messages: [
-              { role: 'system', content: 'You are NoxCode, a full-stack software engineer. Produce complete source files as strict JSON. Output JSON only.' },
-              { role: 'user', content: generationPrompt },
-            ],
-            temperature: 0.2,
-            max_tokens: 6000,
-            stream: false,
-          }),
-          signal: AbortSignal.timeout(48000),
-        });
-
-        if (!generationResponse.ok) {
-          const detail = (await generationResponse.text()).slice(0, 700);
-          throw new Error('Model generation failed (' + generationResponse.status + '): ' + detail);
-        }
-
-        const generationData = await generationResponse.json();
-        const messageContent = generationData?.choices?.[0]?.message?.content;
-        const generatedText = typeof messageContent === 'string'
-          ? messageContent
-          : Array.isArray(messageContent)
-            ? messageContent.map((part: any) => typeof part?.text === 'string' ? part.text : '').join('')
-            : '';
-        let bundle = parseFileBundle(generatedText);
-        let toolFallbackDiagnostic = '';
-        if (!bundle?.length || bundle.some((file) => !file.content.trim())) {
-          send('status', { message: 'Model did not return a file bundle; retrying with the write_files tool…' });
-          try {
-            const writeFilesTool = toolSpecs.find((item) => item.function.name === 'write_files');
-            const fallbackResponse = await fetch(provider.base_url.replace(/\/+$/, '') + '/chat/completions', {
-              method: 'POST',
-              headers: { Authorization: 'Bearer ' + apiKey, 'Content-Type': 'application/json' },
-              body: JSON.stringify({
-                model: provider.model_id,
-                messages: [
-                  { role: 'system', content: 'You are NoxCode. You MUST create the requested complete project files by calling the write_files function. Do not answer with prose. Include package.json and requirements.txt entries for any third-party libraries used by the source.' },
-                  { role: 'user', content: generationPrompt },
-                ],
-                tools: [writeFilesTool],
-                tool_choice: { type: 'function', function: { name: 'write_files' } },
-                temperature: 0.1,
-                max_tokens: 8000,
-                stream: false,
-              }),
-              signal: AbortSignal.timeout(45000),
-            });
-            if (!fallbackResponse.ok) {
-              toolFallbackDiagnostic = ' Tool-call retry returned HTTP ' + fallbackResponse.status + ': ' + (await fallbackResponse.text()).slice(0, 350);
-            } else {
-              const fallbackData = await fallbackResponse.json();
-              bundle = parseWriteFilesToolBundle(fallbackData);
-              if (!bundle?.length) {
-                const fallbackContent = fallbackData?.choices?.[0]?.message?.content;
-                if (typeof fallbackContent === 'string') bundle = parseFileBundle(fallbackContent);
-              }
-              if (!bundle?.length) toolFallbackDiagnostic = ' Tool-call retry returned no write_files call.';
-            }
-          } catch (fallbackError) {
-            toolFallbackDiagnostic = ' Tool-call retry failed: ' + (fallbackError instanceof Error ? fallbackError.message : 'unknown error');
-          }
-        }
-        if (!bundle?.length || bundle.some((file) => !file.content.trim())) {
-          const finishReason = String(generationData?.choices?.[0]?.finish_reason || 'unknown');
-          throw new Error('Could not extract project files from model ' + provider.model_id + ' (finish_reason: ' + finishReason + '). JSON mode is no longer required; the model must return a {"files":[...]} bundle or support the write_files tool. ' + toolFallbackDiagnostic);
-        }
-
-        send('status', { message: 'Saving ' + bundle.length + ' project file(s)…' });
-        const saved = await runTool('write_files', { files: bundle }, db, user.id, projectId);
-        const savedPayload = saved as { files?: unknown };
-        const savedFiles = Array.isArray(savedPayload.files)
-          ? savedPayload.files as Array<{ path: string; bytes?: number }>
-          : [];
-        if (!savedFiles.length) throw new Error('The model returned files, but none were saved to the workspace.');
-
-        const savedPaths = savedFiles.map((file) => file.path);
-        const { data: verification, error: verifyError } = await db.from('project_files')
-          .select('path,kind,content')
-          .eq('project_id', projectId)
-          .eq('user_id', user.id)
-          .in('path', savedPaths);
-        if (verifyError) throw verifyError;
-        const verifiedPaths = new Set((verification || []).filter((row) => row.kind === 'file' && String(row.content || '').length > 0).map((row) => row.path));
-        const missing = savedPaths.filter((path) => !verifiedPaths.has(path));
-        if (missing.length) throw new Error('Some generated files did not persist: ' + missing.join(', '));
-
-        const parsedOutput = (() => {
-          try { return JSON.parse(generatedText); } catch { return null; }
-        })();
-        const summary = typeof parsedOutput?.summary === 'string' ? parsedOutput.summary : 'Generated and saved ' + savedFiles.length + ' file(s).';
-        await db.from('messages').insert({
-          user_id: user.id,
-          conversation_id: conversationId,
-          role: 'assistant',
-          content: summary + '\\n\\nFiles saved:\\n' + savedFiles.map((file) => '- ' + file.path).join('\\n'),
-        });
-        send('tool', { name: 'write_files', status: 'done', result: { ok: true, files: savedFiles } });
-        send('files', { files: savedFiles });
-        send('done', { conversationId, text: summary, filesWritten: savedFiles.length });
-        return;
-      }
-
       const messages = baseMessages.slice();
       let finalText = '';
       let totalToolCalls = 0;
       let filesWritten = 0;
+      const executionDeadline = Date.now() + 51000;
 
       for (let step = 0; step < 8; step++) {
+        const remainingMs = executionDeadline - Date.now();
+        if (remainingMs < 3500) {
+          send('notice', { message: 'Time budget reached. Saved changes are kept; run the next task to continue debugging.' });
+          break;
+        }
         const response = await fetch(provider.base_url.replace(/\/+$/, '') + '/chat/completions', {
           method: 'POST',
           headers: { Authorization: 'Bearer ' + apiKey, 'Content-Type': 'application/json' },
-          body: JSON.stringify({ model: provider.model_id, messages, tools: toolSpecs, tool_choice: looksLikeBuildRequest(prompt) && filesWritten === 0 ? 'required' : 'auto', temperature: 0.15, max_tokens: 6000, stream: true }),
-          signal: AbortSignal.timeout(45000),
+          body: JSON.stringify({ model: provider.model_id, messages, tools: toolSpecs, tool_choice: 'auto', temperature: 0.15, max_tokens: 5000, stream: true }),
+          signal: AbortSignal.timeout(Math.min(26000, Math.max(3000, remainingMs - 1500))),
         });
         if (!response.ok) {
           const detail = (await response.text()).slice(0, 700);
@@ -474,150 +405,124 @@ export async function POST(request: NextRequest) {
         }
         if (!response.body) throw new Error('The model provider returned an empty stream.');
 
-        const reader = response.body.getReader();
-        const decoder = new TextDecoder();
-        let buffer = '';
         let stepText = '';
         const calls = new Map<number, { id: string; name: string; arguments: string }>();
-        let finished = false;
-
-        while (!finished) {
-          const chunk = await reader.read();
-          if (chunk.done) break;
-          buffer += decoder.decode(chunk.value, { stream: true });
-          const lines = buffer.split('\n');
-          buffer = lines.pop() || '';
-          for (const line of lines) {
-            if (!line.startsWith('data:')) continue;
-            const raw = line.slice(5).trim();
-            if (!raw || raw === '[DONE]') { if (raw === '[DONE]') finished = true; continue; }
+        const mergeMessage = (message: any, indexOffset = 0) => {
+          const content = extractResponseText(message?.content);
+          if (content) {
+            stepText += content;
+            finalText += content;
+            send('delta', { text: content });
+          }
+          if (Array.isArray(message?.tool_calls)) {
+            for (const item of message.tool_calls) {
+              const index = Number(item.index ?? indexOffset++);
+              const current = calls.get(index) || { id: '', name: '', arguments: '' };
+              if (item.id) current.id = item.id;
+              const name = item.function?.name;
+              if (name) current.name += name;
+              const args = item.function?.arguments;
+              if (typeof args === 'string') current.arguments += args;
+              else if (args && typeof args === 'object') current.arguments = JSON.stringify(args);
+              calls.set(index, current);
+            }
+          }
+          if (message?.function_call) {
+            const current = calls.get(0) || { id: 'legacy_function_call', name: '', arguments: '' };
+            current.name += message.function_call.name || '';
+            current.arguments += message.function_call.arguments || '';
+            calls.set(0, current);
+          }
+        };
+        const contentType = response.headers.get('content-type') || '';
+        if (contentType.includes('application/json')) {
+          const payload = await response.json();
+          if (payload?.error) throw new Error('Model provider error: ' + (payload.error.message || JSON.stringify(payload.error)).slice(0, 700));
+          mergeMessage(payload?.choices?.[0]?.message);
+        } else {
+          const reader = response.body.getReader();
+          const decoder = new TextDecoder();
+          let buffer = '';
+          let streamDone = false;
+          const consumeFrame = (frame: string) => {
+            const data = frame.split(/\r?\n/)
+              .filter((line) => line.startsWith('data:'))
+              .map((line) => line.slice(5).trim())
+              .join('\n');
+            if (!data || data === '[DONE]') {
+              if (data === '[DONE]') streamDone = true;
+              return;
+            }
             let packet: any;
-            try { packet = JSON.parse(raw); } catch { continue; }
-            const delta = packet?.choices?.[0]?.delta;
-            if (typeof delta?.content === 'string') {
-              stepText += delta.content;
-              finalText += delta.content;
-              send('delta', { text: delta.content });
-            }
-            if (Array.isArray(delta?.tool_calls)) {
-              for (const item of delta.tool_calls) {
-                const index = Number(item.index || 0);
-                const current = calls.get(index) || { id: '', name: '', arguments: '' };
-                if (item.id) current.id = item.id;
-                if (item.function?.name) current.name += item.function.name;
-                if (item.function?.arguments) current.arguments += item.function.arguments;
-                calls.set(index, current);
-              }
-            }
-          }
-        }
-        buffer += decoder.decode();
-        if (buffer.trim().startsWith('data:')) {
-          const raw = buffer.trim().slice(5).trim();
-          if (raw && raw !== '[DONE]') {
-            try {
-              const packet = JSON.parse(raw);
-              const delta = packet?.choices?.[0]?.delta;
-              if (typeof delta?.content === 'string') {
-                stepText += delta.content;
-                finalText += delta.content;
-                send('delta', { text: delta.content });
-              }
-              if (Array.isArray(delta?.tool_calls)) {
-                for (const item of delta.tool_calls) {
-                  const index = Number(item.index || 0);
-                  const current = calls.get(index) || { id: '', name: '', arguments: '' };
-                  if (item.id) current.id = item.id;
-                  if (item.function?.name) current.name += item.function.name;
-                  if (item.function?.arguments) current.arguments += item.function.arguments;
-                  calls.set(index, current);
-                }
-              }
-            } catch { /* Ignore an incomplete terminal frame. */ }
-          }
-        }
-        buffer += decoder.decode();
-        const trailingLine = buffer.trim();
-        if (trailingLine.startsWith('data:')) {
-          const raw = trailingLine.slice(5).trim();
-          if (raw && raw !== '[DONE]') {
-            try {
-              const packet = JSON.parse(raw);
-              const delta = packet?.choices?.[0]?.delta;
-              if (typeof delta?.content === 'string') {
-                stepText += delta.content;
-                finalText += delta.content;
-                send('delta', { text: delta.content });
-              }
-              if (Array.isArray(delta?.tool_calls)) {
-                for (const item of delta.tool_calls) {
-                  const index = Number(item.index ?? 0);
-                  const current = calls.get(index) || { id: '', name: '', arguments: '' };
-                  if (item.id) current.id = item.id;
-                  if (item.function?.name) current.name += item.function.name;
-                  if (item.function?.arguments) current.arguments += item.function.arguments;
-                  calls.set(index, current);
-                }
-              }
-            } catch {
-              // Ignore a partial or malformed final frame.
+            try { packet = JSON.parse(data); }
+            catch { return; }
+            if (packet?.error) throw new Error('Model provider stream error: ' + (packet.error.message || JSON.stringify(packet.error)).slice(0, 700));
+            const choice = packet?.choices?.[0];
+            mergeMessage(choice?.delta || choice?.message);
+          };
+
+          while (!streamDone) {
+            const chunk = await reader.read();
+            if (chunk.done) break;
+            buffer += decoder.decode(chunk.value, { stream: true });
+            let boundary = buffer.search(/\r?\n\r?\n/);
+            while (boundary >= 0) {
+              const frame = buffer.slice(0, boundary);
+              const separator = buffer.slice(boundary).match(/^\r?\n\r?\n/)?.[0] || '\n\n';
+              buffer = buffer.slice(boundary + separator.length);
+              consumeFrame(frame);
+              if (streamDone) break;
+              boundary = buffer.search(/\r?\n\r?\n/);
             }
           }
+          buffer += decoder.decode();
+          if (buffer.trim()) consumeFrame(buffer);
+          try { await reader.cancel(); } catch { /* Stream already closed. */ }
         }
-        const toolCalls = Array.from(calls.entries()).sort((a, b) => a[0] - b[0]).map(([, call]) => call);
+
+        const toolCalls = Array.from(calls.entries()).sort((a, b) => a[0] - b[0]).map(([index, call]) => ({
+          ...call,
+          id: call.id || 'call_' + step + '_' + index,
+        }));
         if (!toolCalls.length) {
           if (filesWritten === 0 && looksLikeBuildRequest(prompt)) {
-            send('status', { message: 'No file action came back; trying structured file generation…' });
-            let bundle = parseFileBundle(finalText);
-            if (!bundle) {
-              try {
-                const fallbackResponse = await fetch(provider.base_url.replace(/\/+$/, '') + '/chat/completions', {
-                  method: 'POST',
-                  headers: { Authorization: 'Bearer ' + apiKey, 'Content-Type': 'application/json' },
-                  body: JSON.stringify({
-                    model: provider.model_id,
-                    messages: [
-                      {
-                        role: 'system',
-                        content: 'Generate complete application files for the request. Return ONLY JSON: {"files":[{"path":"index.html","content":"..."}]}. No markdown, no commentary. The files must be complete, useful, and functional. For unspecified web apps, use a self-contained index.html with inline CSS and JavaScript. For e-commerce, implement search, category filters, cart add/remove/quantity, totals, localStorage persistence, and validated demo checkout. No TODOs or fake buttons. Do not claim payment is processed.',
-                      },
-                      { role: 'user', content: prompt },
-                    ],
-                    temperature: 0.2,
-                    max_tokens: 5000,
-                            stream: false,
-                  }),
-                  signal: AbortSignal.timeout(18000),
-                });
-                if (fallbackResponse.ok) {
-                  const fallbackJson = await fallbackResponse.json();
-                  const fallbackContent = String(fallbackJson?.choices?.[0]?.message?.content || '');
-                  bundle = parseFileBundle(fallbackContent);
-                } else {
-                  const detail = (await fallbackResponse.text()).slice(0, 500);
-                  send('error', { message: 'Structured generation failed (' + fallbackResponse.status + '): ' + detail });
-                }
-              } catch (fallbackError) {
-                send('error', { message: fallbackError instanceof Error ? fallbackError.message : 'Structured generation failed.' });
-              }
-            }
+            const bundle = parseFileBundle(stepText) || parseTextFileBundle(stepText);
             if (bundle?.length) {
-              try {
-                const saved = await runTool('write_files', { files: bundle }, db, user.id, projectId);
-                const savedPayload = saved as { files?: unknown };
-                const savedFiles = Array.isArray(savedPayload.files)
-                  ? savedPayload.files as Array<{ path: string; bytes?: number }>
-                  : [];
-                filesWritten += savedFiles.length;
-                send('tool', { name: 'write_files', status: 'done', result: saved });
-                send('files', { files: savedFiles });
-                if (!finalText.trim()) finalText = 'Created ' + savedFiles.length + ' project file(s) from the generated source.';
-              } catch (saveError) {
-                send('error', { message: saveError instanceof Error ? saveError.message : 'Could not save generated files.' });
-              }
+              send('status', { message: 'Saving ' + bundle.length + ' generated file(s)…' });
+              const saved = await runTool('write_files', { files: bundle }, db, user.id, projectId);
+              const savedPayload = saved as { files?: unknown };
+              const savedFiles = Array.isArray(savedPayload.files)
+                ? savedPayload.files as Array<{ path: string; bytes?: number }>
+                : [];
+              if (!savedFiles.length) throw new Error('The model returned source, but the workspace did not save any files.');
+              filesWritten += savedFiles.length;
+              const parsed = (() => {
+                try {
+                  const candidate = stepText.trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '');
+                  return JSON.parse(candidate);
+                } catch { return null; }
+              })();
+              finalText = typeof parsed?.summary === 'string'
+                ? parsed.summary
+                : 'Generated and saved ' + savedFiles.length + ' project file(s).';
+              await db.from('messages').insert({
+                user_id: user.id,
+                conversation_id: conversationId,
+                role: 'assistant',
+                content: finalText + '\\n\\nFiles saved:\\n' + savedFiles.map((file) => '- ' + file.path).join('\\n'),
+              });
+              send('tool', { name: 'write_files', status: 'done', result: { ok: true, files: savedFiles } });
+              send('files', { files: savedFiles });
             } else {
-              send('error', { message: 'The model did not return valid project files. The workspace was not changed. Try again with a tool-capable model or a simpler request.' });
+              const responseText = stepText.trim();
+              throw new Error(
+                responseText
+                  ? 'The selected model answered, but did not return file content or call a file-writing tool. Choose a model that supports tool calling, or ask for one smaller file at a time. No workspace files were changed.'
+                  : 'The selected model returned an empty response. Check the model ID/provider configuration and try again.',
+              );
             }
+          } else if (stepText.trim()) {
+            finalText = stepText.trim();
           }
           break;
         }
