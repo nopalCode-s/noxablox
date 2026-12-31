@@ -101,7 +101,7 @@ function runtimePackage(rows: WorkspaceRow[]) {
     throw new Error('package.json contains invalid JSON. Fix it before running the project.');
   }
 
-  if (hasHtml || hasJavaScript || files.has(packagePath)) {
+  if (Boolean(htmlEntry) || hasJavaScript || files.has(packagePath)) {
     pkg.name = typeof pkg.name === 'string' && pkg.name ? pkg.name : 'noxcode-workspace';
     pkg.private = true;
     pkg.scripts = pkg.scripts && typeof pkg.scripts === 'object' ? pkg.scripts : {};
