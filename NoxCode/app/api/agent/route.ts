@@ -542,7 +542,7 @@ export async function POST(request: NextRequest) {
                 throw new Error('The model did not create files or call a file tool, and there is not enough time left for a safe retry. No workspace files were changed.');
               }
               send('status', { message: 'Model tidak membuat file lewat tool. Mencoba format file teks…' });
-              const fallbackResponse = await fetch(provider.base_url.replace(/\\/+$/, '') + '/chat/completions', {
+              const fallbackResponse = await fetch(provider.base_url.replace(/\/+$/, '') + '/chat/completions', {
                 method: 'POST',
                 headers: { Authorization: 'Bearer ' + apiKey, 'Content-Type': 'application/json' },
                 body: JSON.stringify({
