@@ -352,6 +352,10 @@ export default function Home() {
   async function sendMessage(event: FormEvent) {
     event.preventDefault();
     if (!prompt.trim() || !activeProject || !providerId || busy) return;
+    if (isDirty) {
+      setNotice('Save or discard your unsaved editor changes before running an agent task.');
+      return;
+    }
     const currentPrompt = prompt.trim();
     setPrompt(''); setNotice(''); setBusy(true);
     setMessages((old) => [...old, { role: 'user', content: currentPrompt }, { role: 'assistant', content: '', tools: [] }]);
